@@ -1,0 +1,235 @@
+# Signing in through an OpenID Connect provider, against a fake one.
+
+use pkg.tull
+use std.binary
+use std.crypto
+use std.http
+use std.http.{Request, Response}
+use std.json
+use std.json.{Json}
+use std.sqlite
+use std.strings
+use std.time.timestamps
+
+# The code the fake provider "sends the user back with" says what its
+# token endpoint answers: the PKCE challenge it was asked with, the nonce,
+# who signed in, their email, whether it's checked, and which key signs.
+struct Code { challenge: string, nonce: string, sub: string, email: string, verified: bool, signer: string = "right" }
+
+fn code_text(code: Code): string {
+  [code.challenge, code.nonce, code.sub, code.email, "{code.verified}", code.signer] >> strings.join("~")
+}
+
+fn text(value: string): Json { json.Text(value) }
+
+fn object(pairs: [(string, Json)]): Json { pairs >> std.maps.from_entries >> json.Object }
+
+# A provider: discovery, keys, and a token endpoint checking the client's
+# secret and the PKCE verifier, answering an ID token signed with `pair`
+# (or `other` for a code asking so).
+fn provider(pair: crypto.KeyPair, other: crypto.KeyPair): fn(Request): Response {
+  fn(request) {
+    "http://{request >> http.header("host") ?? ""}" -> base
+    request.path >> match {
+      "/.well-known/openid-configuration" {
+        object([("issuer", text(base)), ("authorization_endpoint", text("{base}/authorize")),
+          ("token_endpoint", text("{base}/token")), ("jwks_uri", text("{base}/jwks"))]) >> http.json
+      }
+      "/jwks" { object([("keys", json.Array([pair.public >> crypto.public_jwk]))]) >> http.json }
+      "/token" {
+        request >> http.body_form ?? [:] -> form
+        "Basic {"app:s3cret" >> bytes >> binary.to_base64}" -> expected
+        if request >> http.header("authorization") != expected {
+          return object([("error", text("invalid_client"))]) >> http.json >> http.with_status(401)
+        }
+        form >> get("code") ?? "" >> strings.split("~") -> parts
+        if parts >> length != 6 || form >> get("grant_type") != "authorization_code" {
+          return object([("error", text("invalid_grant"))]) >> http.json >> http.with_status(400)
+        }
+        form >> get("code_verifier") ?? "" >> bytes >> crypto.sha256 >> binary.to_base64url -> challenge
+        if challenge != parts >> get_or(0, "") {
+          return object([("error", text("invalid_grant"))]) >> http.json >> http.with_status(400)
+        }
+        object([
+          ("iss", text(base)), ("aud", text("app")), ("sub", text(parts >> get_or(2, ""))),
+          ("exp", json.Int(timestamps.now().nanoseconds / 1000000000 + 300)),
+          ("nonce", text(parts >> get_or(1, ""))), ("email", text(parts >> get_or(3, ""))),
+          ("email_verified", json.Bool(parts >> get_or(4, "") == "true")), ("name", text("Ada")),
+        ]) -> claims
+        if parts >> get_or(5, "") == "right" { pair } else { other } -> signer
+        object([("id_token", text(claims >> tull.sign_token(signer, none))), ("access_token", text("at")),
+          ("token_type", text("Bearer"))]) >> http.json
+      }
+      _ { http.not_found() }
+    }
+  }
+}
+
+fn auth_for(base: string): tull.Auth[tull.SqliteStore] {
+  ["fake", "other"] >> for id {
+    tull.Provider(id: id, issuer: tull.Issuer(url: base), client_id: "app", client_secret: "s3cret",
+      redirect_uri: "http://localhost/auth/callback/{id}") >> tull.discover_provider >> expect("discovered")
+  } -> providers
+  sqlite.memory() >> expect("a database") >> tull.sqlite_store >> expect("a store") >> tull.auth
+    >> then a { a with(providers: providers, error_page: "/signed-out") }
+}
+
+fn cookie(response: Response, name: string): string? {
+  response.headers >> get_or("set-cookie", "") >> strings.split("\n") >> for line {
+    line >> strings.split(";") >> std.lists.first ?? "" -> pair
+    if pair >> strings.starts_with("{name}=") { pair >> slice((name >> length) + 1..) }
+  } >> std.lists.first
+}
+
+# What a sign-in begun through the handler gives: the provider's query,
+# and the cookie keeping the sign-in.
+struct Begun { status: int, location: string, query: [string: string], flow: string }
+
+fn begin(handler: http.Handler, base: string, provider: string, return_to: string): Begun {
+  http.request(http.Get, "/auth/sign-in/{provider}?return_to={return_to >> http.url_encode}") >> handler -> response
+  response.headers >> get_or("location", "") -> location
+  http.request(http.Get, location >> slice((base >> length)..)) -> asked
+  Begun(status: response.status, location: location, query: asked.query, flow: response >> cookie("tull_session_flow") ?? "")
+}
+
+# The callback with the code and state, and the begun sign-in's cookie.
+fn callback(handler: http.Handler, provider: string, code: string, state: string, flow: string): Response {
+  http.request(http.Get, "/auth/callback/{provider}?code={code >> http.url_encode}&state={state >> http.url_encode}")
+    -> request
+  request with(headers: ["cookie": "tull_session_flow={flow}"]) >> handler
+}
+
+fn code_for(begun: Begun, sub: string, email: string, verified: bool): string {
+  Code(challenge: begun.query >> get_or("code_challenge", ""), nonce: begun.query >> get_or("nonce", ""), sub: sub,
+    email: email, verified: verified) >> code_text
+}
+
+fn signed_in_email(handler: http.Handler, response: Response): string {
+  response >> cookie("tull_session") ?? return "no session" -> token
+  http.request(http.Get, "/auth/session") with(headers: ["cookie": "tull_session={token}"]) >> handler -> answer
+  answer.body >> binary.to_text ?? "" >> json.parse ?? json.Null -> body
+  body >> json.field("user") ?>> json.field("email") ?>> json.as_text ?? "nobody"
+}
+
+fn with_provider[T](work: fn(string): T): T {
+  crypto.generate_key(crypto.ES256) -> pair
+  crypto.generate_key(crypto.ES256) -> other
+  http.serving(provider(pair, other), work) -> (result, _)
+  result
+}
+
+test "signing in begins with a redirect to the provider, asking with PKCE" {
+  with_provider(fn(base) {
+    auth_for(base) >> tull.handler -> handler
+    handler >> begin(base, "fake", "/dashboard") -> begun
+    begun.status >> assert_eq(303)
+    (begun.location >> strings.starts_with("{base}/authorize?")) >> assert
+    begun.query >> get("response_type") >> assert_eq("code")
+    begun.query >> get("client_id") >> assert_eq("app")
+    begun.query >> get("redirect_uri") >> assert_eq("http://localhost/auth/callback/fake")
+    begun.query >> get("scope") >> assert_eq("openid email profile")
+    begun.query >> get("code_challenge_method") >> assert_eq("S256")
+    (begun.flow >> strings.contains(begun.query >> get_or("state", "?"))) >> assert
+    http.request(http.Get, "/auth/sign-in/nobody") >> handler >> then r { r.status } >> assert_eq(404)
+  })
+}
+
+test "coming back signs in a new user, their email checked, and returns them" {
+  with_provider(fn(base) {
+    auth_for(base) >> tull.handler -> handler
+    handler >> begin(base, "fake", "/dashboard") -> begun
+    handler >> callback("fake", begun >> code_for("sub-1", "Ada@Example.com", true), begun.query >> get_or("state", ""),
+      begun.flow) -> back
+    back.status >> assert_eq(303)
+    back.headers >> get("location") >> assert_eq("/dashboard")
+    handler >> signed_in_email(back) >> assert_eq("ada@example.com")
+    (back.headers >> get_or("set-cookie", "") >> strings.contains("tull_session_flow=; Path=/auth; Max-Age=0")) >> assert
+  })
+}
+
+test "the same provider account signs in the same user again" {
+  with_provider(fn(base) {
+    auth_for(base) -> auth
+    auth >> tull.handler -> handler
+    [1, 2] >> for _ {
+      handler >> begin(base, "fake", "/") -> begun
+      handler >> callback("fake", begun >> code_for("sub-1", "ada@example.com", true), begun.query >> get_or("state", ""),
+        begun.flow) >> cookie("tull_session") ?? "" -> token
+      auth >> tull.session(token) >> expect("no error") >> expect("signed in") >> then s { s.user.id }
+    } -> ids
+    (ids >> get_or(0, "a") == ids >> get_or(1, "b")) >> assert
+  })
+}
+
+test "a checked email links a second provider to its user, an unchecked one doesn't" {
+  with_provider(fn(base) {
+    auth_for(base) -> auth
+    auth >> tull.handler -> handler
+    handler >> begin(base, "fake", "/") -> first
+    handler >> callback("fake", first >> code_for("sub-1", "ada@example.com", true), first.query >> get_or("state", ""),
+      first.flow) -> _
+    handler >> begin(base, "other", "/") -> second
+    handler >> callback("other", second >> code_for("x-9", "ada@example.com", true), second.query >> get_or("state", ""),
+      second.flow) -> linked
+    handler >> signed_in_email(linked) >> assert_eq("ada@example.com")
+    auth.store >> tull.user_by_email("ada@example.com") >> expect("no error") >> expect("a user") -> ada
+    auth.store >> tull.account_of(ada.id, "other") >> expect("no error") >> then a { a != none } >> assert
+
+    # not when the provider hasn't checked the email
+    handler >> begin(base, "other", "/") -> third
+    handler >> callback("other", third >> code_for("x-10", "ada@example.com", false), third.query >> get_or("state", ""),
+      third.flow) >> then r { r.headers >> get("location") } >> assert_eq("/signed-out?error=email_taken")
+  })
+}
+
+test "a password user whose email isn't checked isn't taken over" {
+  with_provider(fn(base) {
+    auth_for(base) -> auth
+    auth >> tull.sign_up("ada@example.com", "correct horse", none) >> expect("signed up") -> _
+    auth >> tull.handler -> handler
+    handler >> begin(base, "fake", "/") -> begun
+    handler >> callback("fake", begun >> code_for("sub-1", "ada@example.com", true), begun.query >> get_or("state", ""),
+      begun.flow) -> back
+    back.headers >> get("location") >> assert_eq("/signed-out?error=email_taken")
+    back >> cookie("tull_session") >> assert_eq(none)
+  })
+}
+
+test "a callback that isn't this sign-in's fails" {
+  with_provider(fn(base) {
+    auth_for(base) >> tull.handler -> handler
+    handler >> begin(base, "fake", "/") -> begun
+    begun >> code_for("sub-1", "ada@example.com", true) -> code
+    begun.query >> get_or("state", "") -> state
+    fn(r: Response) { r.headers >> get_or("location", "") } -> location
+    "/signed-out?error=provider_failed" -> failed
+    # another state, no cookie, another provider's cookie, the provider refusing
+    handler >> callback("fake", code, "forged", begun.flow) >> location >> assert_eq(failed)
+    handler >> callback("fake", code, state, "") >> location >> assert_eq(failed)
+    handler >> callback("other", code, state, begun.flow) >> location >> assert_eq(failed)
+    http.request(http.Get, "/auth/callback/fake?error=access_denied&state={state}") -> denied
+    denied with(headers: ["cookie": "tull_session_flow={begun.flow}"]) >> handler >> location >> assert_eq(failed)
+    # a code the token endpoint refuses (another PKCE challenge), an ID token
+    # with another nonce, or signed by another key
+    Code(challenge: "other", nonce: begun.query >> get_or("nonce", ""), sub: "s", email: "a@b.co", verified: true)
+      >> code_text >> then c { handler >> callback("fake", c, state, begun.flow) } >> location >> assert_eq(failed)
+    Code(challenge: begun.query >> get_or("code_challenge", ""), nonce: "other", sub: "s", email: "a@b.co", verified: true)
+      >> code_text >> then c { handler >> callback("fake", c, state, begun.flow) } >> location >> assert_eq(failed)
+    Code(challenge: begun.query >> get_or("code_challenge", ""), nonce: begun.query >> get_or("nonce", ""), sub: "s",
+      email: "a@b.co", verified: true, signer: "other")
+      >> code_text >> then c { handler >> callback("fake", c, state, begun.flow) } >> location >> assert_eq(failed)
+    # and the right one still works
+    handler >> callback("fake", code, state, begun.flow) >> location >> assert_eq("/")
+  })
+}
+
+test "only a path on this site is returned to" {
+  with_provider(fn(base) {
+    auth_for(base) >> tull.handler -> handler
+    ["//evil.example.com", "https://evil.example.com", "/\\evil.example.com", "/fine?x=1"] >> for target {
+      handler >> begin(base, "fake", target) -> begun
+      handler >> callback("fake", begun >> code_for("sub-1", "ada@example.com", true), begun.query >> get_or("state", ""),
+        begun.flow) >> then r { r.headers >> get_or("location", "") }
+    } >> assert_eq(["/", "/", "/", "/fine?x=1"])
+  })
+}

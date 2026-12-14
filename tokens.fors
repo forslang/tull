@@ -81,12 +81,22 @@ pub fn describe_token_error(error: TokenError): string {
 # issuer adds later (when it rotates its keys) is known after fetching again.
 pub fn discover(issuer: Issuer): Result[KeySet, TokenError] {
   if issuer.jwks_url -> url { return url >> fetch_json? >> key_set >> keys_error }
+  issuer >> discovery? -> document
+  document >> text_field("jwks_uri")? >> fetch_json? >> key_set >> keys_error
+}
+
+# The issuer's discovery document, `{url}/.well-known/openid-configuration`.
+pub fn discovery(issuer: Issuer): Result[Json, TokenError] {
   (issuer.url >> strings.trim_end) -> base
   if base >> strings.ends_with("/") { base >> slice(0..(base >> length) - 1) } else { base } -> trimmed
-  "{trimmed}/.well-known/openid-configuration" >> fetch_json? -> document
-  document >> json.field("jwks_uri") ?>> json.as_text ?? return Err(Keys(message: "the discovery document has no jwks_uri"))
-    -> jwks_uri
-  jwks_uri >> fetch_json? >> key_set >> keys_error
+  "{trimmed}/.well-known/openid-configuration" >> fetch_json
+}
+
+# A text field of a discovery document, or an Err saying it has none.
+pub fn text_field(document: Json, name: string): Result[string, TokenError] {
+  document >> json.field(name) ?>> json.as_text ?? return Err(Keys(message: "the discovery document has no {name}"))
+    -> found
+  Ok(found)
 }
 
 # Reads a JWKS document (`{"keys": [...]}`) as a key set, leaving out keys
@@ -253,14 +263,14 @@ pub fn sign_token[T: Jsonable](claims: T, keys: crypto.KeyPair, kid: string?): s
 fn part(value: Json): string { value >> json.stringify >> bytes >> binary.to_base64url }
 
 # A base64url part as JSON, or none.
-fn read(part: string): Json? {
+pub fn read(part: string): Json? {
   part >> binary.from_base64url ?? return none -> data
   data >> binary.to_text ?? return none -> text
   text >> json.parse ?? none
 }
 
 # A URL's JSON, fetched.
-fn fetch_json(url: string): Result[Json, TokenError] {
+pub fn fetch_json(url: string): Result[Json, TokenError] {
   url >> http.get >> match {
     Ok(response) { response }
     Err(error) { return Err(Keys(message: "{url}: {error.message}")) }

@@ -1,7 +1,8 @@
-# Authentication for Fors programs: accounts with email and password,
-# sessions kept in a cookie (or sent as a bearer token), signing out here or
-# everywhere, and an HTTP handler answering sign-up, sign-in, sign-out and
-# the current session as JSON.
+# Authentication for Fors programs: accounts with email and password, or
+# signed in through an OpenID Connect provider, sessions kept in a cookie
+# (or sent as a bearer token), signing out here or everywhere, and an HTTP
+# handler answering sign-up, sign-in, sign-out and the current session as
+# JSON.
 #
 # Users, accounts and sessions are kept by a store, whichever database it
 # uses, through the traits UserStore, AccountStore and SessionStore;
@@ -18,6 +19,7 @@ use std.crypto
 use std.http
 use std.http.{Request, Response}
 use std.json
+use std.log
 use std.results
 use std.sqlite
 use std.strings
@@ -25,10 +27,14 @@ use std.time.durations
 use std.time.timestamps
 use std.time.timestamps.Timestamp
 use tokens
+use providers
 
 # Checking tokens an identity provider signs (see tokens.fors).
 pub use tokens.{Issuer, KeySet, Key, KeptKeys, TokenError, describe_token_error, discover, key_set, keep_keys, verify_token,
   verify_with, sign_token}
+
+# Signing in through an OpenID Connect provider (see providers.fors).
+pub use providers.{Provider, discover_provider, Authorization, authorization, ProviderUser, exchange}
 
 # Someone who can sign in: an id of its own, an email (in lower case),
 # maybe a name, when the email was shown to be theirs (none: not yet), and
@@ -78,6 +84,7 @@ pub trait UserStore {
 pub trait AccountStore {
   fn create_account(store: Self, account: Account): Result[none, StoreError]
   fn account_of(store: Self, user_id: string, provider: string): Result[Account?, StoreError]
+  fn account_by_provider(store: Self, provider: string, provider_account_id: string): Result[Account?, StoreError]
 }
 
 # Keeps sessions, by their token's hash.
@@ -92,7 +99,9 @@ pub trait SessionStore {
 # How authentication is set up: the store, the cookie the session token
 # goes in (`secure_cookie` sends it over HTTPS only), how many days a
 # session lasts (renewed once half of it has passed while it is used), the
-# shortest password, and the path `handler` answers under.
+# shortest password, the path `handler` answers under, the providers users
+# can sign in through, and the page a sign-in through one that fails sends
+# them to (with `?error=` and why).
 pub struct Auth[S] {
   store: S
   cookie: string = "tull_session"
@@ -100,6 +109,8 @@ pub struct Auth[S] {
   session_days: int = 30
   min_password: int = 8
   base: string = "/auth"
+  providers: [Provider] = []
+  error_page: string = "/"
 }
 
 # Authentication over the store, with the defaults; `with` changes them:
@@ -118,6 +129,10 @@ pub enum AuthError {
   # No user has this email and password (which of the two is wrong isn't
   # said, so nobody learns which emails have accounts).
   WrongCredentials
+  # No provider of the auth has this id.
+  UnknownProvider
+  # Signing in through a provider failed; the reason says how.
+  ProviderFailed(reason: string)
   # The store failed.
   Store(error: StoreError)
 }
@@ -129,6 +144,8 @@ pub fn describe(error: AuthError): string {
     InvalidEmail { "this isn't an email address" }
     WeakPassword(reason) { reason }
     WrongCredentials { "the email or the password is wrong" }
+    UnknownProvider { "there is no such provider to sign in through" }
+    ProviderFailed(reason) { "signing in through the provider failed: {reason}" }
     Store(error: Taken) { "the store already holds this" }
     Store(error: Failed(message)) { "the store failed: {message}" }
   }
@@ -177,6 +194,89 @@ pub fn sign_in[S: UserStore + AccountStore + SessionStore](auth: Auth[S], email:
   # whether the email has an account
   password >> crypto.verify_password(unknown_user) -> _
   Err(WrongCredentials)
+}
+
+# Signs in the user a provider vouches for, starting a session: the user
+# whose account with the provider this is; else, when the provider has
+# checked the email and a user has it whose email is checked too, that user,
+# the account linked to them; else a new user, their email checked if the
+# provider says so. A user with the email whose email isn't checked isn't
+# linked (whoever made them may not own the email), and is `EmailTaken`.
+pub fn sign_in_as[S: UserStore + AccountStore + SessionStore](auth: Auth[S], provider: string,
+  who: ProviderUser): Result[SignedIn, AuthError] {
+  auth.store >> account_by_provider(provider, who.subject) >> results.map_error(Store)? -> account
+  if account -> a {
+    auth.store >> user_by_id(a.user_id) >> results.map_error(Store)? -> user
+    return auth >> start_session(user ?? return Err(Store(error: Failed(message: "an account's user is missing"))))
+  }
+  who.email ?>> normal_email ?? return Err(ProviderFailed(reason: "the provider gave no email address")) -> email
+  timestamps.now() -> now
+  Account(user_id: "", provider: provider, provider_account_id: who.subject, created_at: now) -> new_account
+  auth.store >> user_by_email(email) >> results.map_error(Store)? -> existing
+  if existing -> user {
+    if !who.email_verified || !(user >> is_verified) { return Err(EmailTaken) }
+    auth.store >> create_account(new_account with(user_id: user.id)) >> results.map_error(Store)?
+    return auth >> start_session(user)
+  }
+  User(id: new_id(), email: email, name: who.name, email_verified_at: if who.email_verified { now } else { none },
+    created_at: now, updated_at: now) -> user
+  auth.store >> create_user(user) >> match {
+    Ok(_) {}
+    Err(Taken) { return Err(EmailTaken) }
+    Err(other) { return Err(Store(error: other)) }
+  }
+  auth.store >> create_account(new_account with(user_id: user.id)) >> results.map_error(Store)?
+  auth >> start_session(user)
+}
+
+# Begins signing in through the provider: a redirect to it, setting a
+# cookie (for ten minutes, under the auth's base) that keeps what must
+# come back. `return_to` is the path to send the user to once signed in;
+# one that isn't a path on this site is "/".
+pub fn begin_provider_sign_in[S](auth: Auth[S], provider: string, return_to: string?): Result[Response, AuthError] {
+  auth.providers >> std.lists.find(fn(p) { p.id == provider }) ?? return Err(UnknownProvider) -> found
+  found >> authorization -> begun
+  [provider >> bytes >> binary.to_base64url, begun.state, begun.verifier, begun.nonce,
+    return_to >> safe_path >> bytes >> binary.to_base64url] >> strings.join(".") -> kept
+  http.redirect(begun.url) >> http.with_cookie(http.Cookie(name: auth >> flow_cookie, value: kept, path: auth.base,
+    max_age: 600, secure: auth.secure_cookie)) -> response
+  Ok(response)
+}
+
+# Finishes signing in through the provider, with the request it sent the
+# user back with: its state checked against the cookie's, its code
+# exchanged, and the user it vouches for signed in (see `sign_in_as`).
+# Gives who signed in and the path to send them to.
+pub fn finish_provider_sign_in[S: UserStore + AccountStore + SessionStore](auth: Auth[S], provider: string,
+  request: Request): Result[(SignedIn, string), AuthError] {
+  auth.providers >> std.lists.find(fn(p) { p.id == provider }) ?? return Err(UnknownProvider) -> found
+  if request.query >> get("error") -> error { return Err(ProviderFailed(reason: "the provider said {error}")) }
+  request >> http.cookies >> get(auth >> flow_cookie) ?? return Err(ProviderFailed(reason: "the sign-in wasn't begun here, or took too long"))
+    -> kept
+  kept >> strings.split(".") >> match {
+    [p, s, v, n, r] { (p, s, v, n, r) }
+    _ { return Err(ProviderFailed(reason: "the sign-in's cookie is broken")) }
+  } -> (kept_provider, state, verifier, nonce, return_to)
+  kept_provider >> binary.from_base64url ?? bytes("") >> binary.to_text ?? "" -> began_with
+  request.query >> get("state") ?? "" -> given_state
+  if began_with != provider || !crypto.equal(given_state >> bytes, state >> bytes) {
+    return Err(ProviderFailed(reason: "the state the provider sent back isn't this sign-in's"))
+  }
+  request.query >> get("code") ?? return Err(ProviderFailed(reason: "the provider sent no code")) -> code
+  found >> exchange(code, verifier, nonce) >> results.map_error(fn(reason) { ProviderFailed(reason: reason) })? -> who
+  auth >> sign_in_as(provider, who)? -> signed
+  return_to >> binary.from_base64url ?? bytes("") >> binary.to_text ?? "/" -> path
+  Ok((signed, path >> safe_path))
+}
+
+# The cookie keeping a sign-in through a provider while the user is there.
+fn flow_cookie[S](auth: Auth[S]): string { "{auth.cookie}_flow" }
+
+# The path, if it is one on this site, else "/": not another site's URL,
+# nor `//host` or `/\host`, which browsers read as one.
+fn safe_path(path: string?): string {
+  path ?? return "/" -> p
+  if p >> strings.starts_with("/") && !(p >> strings.starts_with("//")) && !(p >> strings.starts_with("/\\")) { p } else { "/" }
 }
 
 # Starts a session for the user: a new random token (32 bytes, base64url),
@@ -278,7 +378,13 @@ struct Problem: json.Jsonable { title: string, status: int, detail: string }
 # - `POST /auth/sign-in` with `{"email", "password"}`: 200 and the session
 #   (401 when they're wrong);
 # - `POST /auth/sign-out`: 204, ending the session;
-# - `GET /auth/session`: 200 and the session, or 401.
+# - `GET /auth/session`: 200 and the session, or 401;
+# - `GET /auth/sign-in/{provider}?return_to=/path`: a redirect to the
+#   provider (404 for one the auth doesn't have);
+# - `GET /auth/callback/{provider}`, where the provider sends the user
+#   back: signed in, and a redirect to the path they came from; when it
+#   fails, a redirect to the auth's `error_page` with `?error=` and
+#   `provider_failed`, `email_taken`, `unknown_provider` or `server_error`.
 #
 # Anything else under the base is a 404. Route the base's requests to it:
 # `router >> http.route("/auth/*rest", tull.handler(auth))`.
@@ -317,6 +423,29 @@ pub fn handler[S: UserStore + AccountStore + SessionStore](auth: Auth[S]): http.
           Err(error) { error >> error_answer }
         }
       }
+      (http.Get, ["sign-in", provider]) {
+        auth >> begin_provider_sign_in(provider, request.query >> get("return_to")) >> match {
+          Ok(response) { response }
+          Err(error) { error >> error_answer }
+        }
+      }
+      (http.Get, ["callback", provider]) {
+        auth >> finish_provider_sign_in(provider, request) >> match {
+          Ok((signed, path)) { http.redirect(path) >> with_session(auth, signed) }
+          Err(error) {
+            log.warn_with("signing in through a provider failed", [log.field("provider", provider),
+              log.field("error", error >> describe)])
+            error >> match {
+              EmailTaken { "email_taken" }
+              UnknownProvider { "unknown_provider" }
+              ProviderFailed { "provider_failed" }
+              _ { "server_error" }
+            } -> code
+            if auth.error_page >> strings.contains("?") { "&" } else { "?" } -> joiner
+            http.redirect("{auth.error_page}{joiner}error={code}")
+          }
+        } >> http.without_cookie(auth >> flow_cookie, auth.base)
+      }
       _ { http.not_found() }
     }
   }
@@ -341,6 +470,8 @@ fn error_answer(error: AuthError): Response {
     InvalidEmail { 422 }
     WeakPassword { 422 }
     WrongCredentials { 401 }
+    UnknownProvider { 404 }
+    ProviderFailed { 401 }
     Store { 500 }
   } -> status
   Problem(title: if status == 500 { "Internal Server Error" } else { "Request failed" }, status: status,
@@ -461,6 +592,12 @@ impl AccountStore for SqliteStore {
   fn account_of(store: SqliteStore, user_id: string, provider: string): Result[Account?, StoreError] {
     store.db >> sqlite.query_one("select * from tull_accounts where user_id = ? and provider = ?", (user_id, provider))
       -> found: Result[Account?, sqlite.SqlError]
+    found >> stored
+  }
+
+  fn account_by_provider(store: SqliteStore, provider: string, provider_account_id: string): Result[Account?, StoreError] {
+    store.db >> sqlite.query_one("select * from tull_accounts where provider = ? and provider_account_id = ?",
+      (provider, provider_account_id)) -> found: Result[Account?, sqlite.SqlError]
     found >> stored
   }
 }

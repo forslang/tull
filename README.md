@@ -18,8 +18,11 @@ the border that checks who you are before letting you through.
 - Checking access tokens an identity provider signs (any OpenID Connect
   provider, or issuer publishing a JWKS): ES256, EdDSA and RS256.
 
-Signing in through other providers (OAuth and OpenID Connect), email
-verification, password reset, two-factor codes and passkeys are planned.
+- Signing in through any OpenID Connect provider (the authorization code flow
+  with PKCE), linking a provider's account to a user by a checked email.
+
+Email verification, password reset, two-factor codes and passkeys are
+planned.
 
 ## Setting up
 
@@ -109,6 +112,61 @@ error in words.
 An unknown email and a wrong password give the same error and take as long, so
 nobody can find out which emails have accounts.
 
+## Signing in through a provider
+
+Users can sign in through any OpenID Connect provider (Google, Microsoft,
+Keycloak, an app of your own built on Better Auth). Register a client with it,
+with `{your site}/auth/callback/{id}` as its redirect URI, and give the auth
+the provider, discovered when the program starts:
+
+```fors
+tull.Provider(
+  id: "lexlink",
+  issuer: tull.Issuer(url: "https://lexlink.example.com/api/auth"),
+  client_id: "my-app",
+  client_secret: "CLIENT_SECRET" >> env.get,
+  redirect_uri: "https://app.example.com/auth/callback/lexlink",
+) >> tull.discover_provider? -> lexlink
+
+auth with(providers: [lexlink], error_page: "/sign-in") -> auth
+```
+
+A link to `/auth/sign-in/lexlink?return_to=/dashboard` sends the user to the
+provider; it sends them back to `/auth/callback/lexlink`, and the handler signs
+them in and sends them on to `/dashboard`. `return_to` is a path on your site;
+anything else is `/`. When signing in fails, the handler sends them to the
+`error_page` with `?error=` and `provider_failed` (refused, or anything not
+right), `email_taken`, `unknown_provider` or `server_error`, and logs why as a
+warning.
+
+What it checks:
+
+- the state the provider sends back is this sign-in's, kept in a cookie for
+  ten minutes (HttpOnly, SameSite=Lax, under the auth's base);
+- the code is exchanged with a PKCE verifier (S256) and the client's secret
+  (HTTP Basic; a provider without `client_secret` is a public client);
+- the ID token is signed by the provider's keys (fetched again once if it
+  names a key they lack), from its issuer, for this client, not expired, and
+  holds this sign-in's nonce.
+
+Who signed in becomes a user like this:
+
+- the user whose account with this provider (its `sub`) it is;
+- else, when the provider says the email is checked (`email_verified`) and a
+  user has it whose email is checked too, that user, the provider's account
+  linked to them;
+- else a new user, their email checked if the provider says so.
+
+A user who has the email but whose own email isn't checked isn't linked: whoever
+signed up with a password may not own the email, and linking would let them
+keep a way into the account. That is `email_taken`.
+
+The same steps are functions for flows of your own:
+`tull.begin_provider_sign_in(auth, id, return_to)` gives the redirect,
+`tull.finish_provider_sign_in(auth, id, request)` gives who signed in and where
+to send them, and `tull.sign_in_as(auth, id, who)` signs in a
+`tull.ProviderUser` however you got one.
+
 ## Tokens from an identity provider
 
 An API whose clients sign in somewhere else (an OpenID Connect provider such as
@@ -176,7 +234,8 @@ impl tull.UserStore for MyStore {
 }
 ```
 
-`create_user` and `create_account` give `Err(tull.Taken)` when the email, or
+`AccountStore` also finds an account by its provider and the provider's id for
+the user (`account_by_provider`). `create_user` and `create_account` give `Err(tull.Taken)` when the email, or
 the provider's account, is taken already.
 
 ## Using it

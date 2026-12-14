@@ -1,0 +1,129 @@
+# Signing in through an OpenID Connect provider: the authorization code
+# flow with PKCE (RFC 7636) and a nonce, the ID token checked with the
+# provider's keys.
+
+use std.binary
+use std.crypto
+use std.http
+use std.json
+use std.json.{Json}
+use std.lists
+use std.strings
+use tokens
+use tokens.{Issuer, KeySet, TokenError}
+
+# A provider users sign in through: its `id` (what their accounts are kept
+# under: "lexlink", "google"), its issuer, the client registered with it
+# (its id, and its secret unless it is a public client), the URL it sends
+# users back to (the handler's `{base}/callback/{id}`, as registered with
+# the provider), and the scopes asked for. `discover_provider` fills in
+# the rest from its discovery document.
+pub struct Provider {
+  id: string
+  issuer: Issuer
+  client_id: string
+  client_secret: string? = none
+  redirect_uri: string
+  scopes: [string] = ["openid", "email", "profile"]
+  authorization_endpoint: string = ""
+  token_endpoint: string = ""
+  keys: KeySet = KeySet()
+}
+
+# The provider with its endpoints and keys, read from its discovery
+# document: call it when the program starts.
+pub fn discover_provider(provider: Provider): Result[Provider, TokenError] {
+  provider.issuer >> tokens.discovery? -> document
+  document >> tokens.text_field("authorization_endpoint")? -> authorization
+  document >> tokens.text_field("token_endpoint")? -> token
+  provider.issuer >> tokens.discover? -> keys
+  Ok(provider with(authorization_endpoint: authorization, token_endpoint: token, keys: keys))
+}
+
+# A sign-in begun: the URL to send the user to, and what must come back
+# with them (the state) or be kept until they do (the PKCE verifier, the
+# nonce the ID token must hold).
+pub struct Authorization { url: string, state: string, verifier: string, nonce: string }
+
+# Begins a sign-in through the provider: a new state, PKCE verifier and
+# nonce, and the provider's URL asking for them.
+pub fn authorization(provider: Provider): Authorization {
+  random() -> state
+  random() -> verifier
+  random() -> nonce
+  verifier >> bytes >> crypto.sha256 >> binary.to_base64url -> challenge
+  [
+    "response_type": "code",
+    "client_id": provider.client_id,
+    "redirect_uri": provider.redirect_uri,
+    "scope": provider.scopes >> strings.join(" "),
+    "state": state,
+    "code_challenge": challenge,
+    "code_challenge_method": "S256",
+    "nonce": nonce,
+  ] >> http.query -> query
+  if provider.authorization_endpoint >> strings.contains("?") { "&" } else { "?" } -> joiner
+  Authorization(url: "{provider.authorization_endpoint}{joiner}{query}", state: state, verifier: verifier, nonce: nonce)
+}
+
+# Who the provider says signed in: its id for them (`sub`), their email if
+# it gave one and whether it has checked it is theirs, and their name.
+pub struct ProviderUser { subject: string, email: string?, email_verified: bool, name: string? }
+
+# Exchanges the code the provider sent the user back with for tokens, and
+# reads who signed in from the ID token, once it is checked: signed by the
+# provider's keys (fetched again once if it names a key they lack), from
+# its issuer, for this client, not expired, and holding the nonce.
+pub fn exchange(provider: Provider, code: string, verifier: string, nonce: string): Result[ProviderUser, string] {
+  [
+    "grant_type": "authorization_code",
+    "code": code,
+    "redirect_uri": provider.redirect_uri,
+    "code_verifier": verifier,
+  ] -> form
+  if provider.client_secret -> secret {
+    (form, ["authorization": "Basic {"{provider.client_id >> http.url_encode}:{secret >> http.url_encode}" >> bytes >> binary.to_base64}"])
+  } else {
+    (form >> set("client_id", provider.client_id), [:])
+  } -> (fields, auth_headers)
+  http.Call(method: http.Post, url: provider.token_endpoint, body: fields >> http.query >> bytes,
+    headers: auth_headers >> set("content-type", "application/x-www-form-urlencoded") >> set("accept", "application/json"))
+    >> http.send >> match {
+    Ok(response) { response }
+    Err(error) { return Err("the token endpoint couldn't be reached: {error.message}") }
+  } -> response
+  response.body >> binary.to_text ?? "" >> json.parse ?? json.Null -> answer
+  if response.status != 200 {
+    answer >> json.field("error") ?>> json.as_text ?? "status {response.status}" -> reason
+    return Err("the token endpoint refused the code: {reason}")
+  }
+  answer >> json.field("id_token") ?>> json.as_text ?? return Err("the token endpoint gave no ID token") -> id_token
+  provider.issuer with(audience: provider.client_id) -> issuer
+  id_token >> tokens.verify_token(provider.keys, issuer) -> first: Result[Json, TokenError]
+  first >> match {
+    Err(tokens.UnknownKey) {
+      issuer >> tokens.discover >> match {
+        Ok(keys) { id_token >> tokens.verify_token(keys, issuer) }
+        Err(error) { Err(error) }
+      }
+    }
+    _ { first }
+  } -> checked: Result[Json, TokenError]
+  checked >> match {
+    Ok(claims) { claims }
+    Err(error) { return Err("the ID token isn't valid: {error >> tokens.describe_token_error}") }
+  } -> claims
+  claims >> json.field("nonce") ?>> json.as_text -> given
+  if given != nonce { return Err("the ID token isn't for this sign-in (its nonce differs)") }
+  claims >> json.field("sub") ?>> json.as_text ?? return Err("the ID token names nobody (no sub)") -> subject
+  claims >> json.field("email_verified") -> verified
+  Ok(ProviderUser(
+    subject: subject,
+    email: claims >> json.field("email") ?>> json.as_text,
+    email_verified: (verified ?>> json.as_bool) == true || (verified ?>> json.as_text) == "true",
+    name: claims >> json.field("name") ?>> json.as_text,
+  ))
+}
+
+# 32 random bytes, as base64url.
+fn random(): string { 32 >> crypto.random_bytes >> binary.to_base64url }
