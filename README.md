@@ -244,7 +244,7 @@ the provider's account, is taken already.
 In your `fors.project`:
 
 ```fors
-dependencies: ["tull": Dependency(git: "https://github.com/forslang/tull", version: "0.4.0")],
+dependencies: ["tull": Dependency(git: "https://github.com/forslang/tull", version: "0.4.1")],
 ```
 
 The tests are in `tests/`: `fors test tests` runs them.
