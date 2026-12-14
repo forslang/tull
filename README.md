@@ -11,9 +11,12 @@ the border that checks who you are before letting you through.
 - Signing out, on one device or everywhere.
 - An HTTP handler answering sign-up, sign-in, sign-out and the current
   session as JSON.
-- Users, accounts and sessions kept by a store behind traits (`UserStore`,
-  `AccountStore`, `SessionStore`), so any database can hold them. SQLite comes
-  with it.
+- Verifying an email and resetting a password through links sent by email.
+  tull makes the links and checks them; your program sends the emails, the way
+  it likes.
+- Users, accounts, sessions and the links sent kept by a store behind traits
+  (`UserStore`, `AccountStore`, `SessionStore`, `VerificationStore`), so any
+  database can hold them. SQLite comes with it.
 
 - Checking access tokens an identity provider signs (any OpenID Connect
   provider, or issuer publishing a JWKS): ES256, EdDSA and RS256.
@@ -21,8 +24,7 @@ the border that checks who you are before letting you through.
 - Signing in through any OpenID Connect provider (the authorization code flow
   with PKCE), linking a provider's account to a user by a checked email.
 
-Email verification, password reset, two-factor codes and passkeys are
-planned.
+Two-factor codes and passkeys are planned.
 
 ## Setting up
 
@@ -34,7 +36,7 @@ sqlite.open("app.db")? >> tull.sqlite_store? >> tull.auth -> auth
 ```
 
 `tull.sqlite_store` makes its tables (`tull_users`, `tull_accounts`,
-`tull_sessions`) when they aren't there. In tests, `sqlite.memory()` gives a
+`tull_sessions`, `tull_verifications`) when they aren't there. In tests, `sqlite.memory()` gives a
 fresh database each time.
 
 `tull.auth(store)` takes the defaults, and `with` changes them:
@@ -46,6 +48,10 @@ fresh database each time.
 | `session_days` | `30` | how long a session lasts, renewed once half has passed |
 | `min_password` | `8` | the shortest password |
 | `base` | `"/auth"` | where the handler answers |
+| `url` | `""` | the handler's address as browsers see it, for links in emails (see below) |
+| `send_verification`, `send_reset` | `none` | functions sending emails (see below) |
+| `reset_page` | `"/reset-password"` | your page for choosing a new password |
+| `verify_hours`, `reset_minutes` | `24`, `60` | how long the links work |
 
 ## The handler
 
@@ -57,6 +63,11 @@ fresh database each time.
 | `POST /auth/sign-in` `{"email", "password"}` | 200 and the session, its cookie set; 401 when they're wrong |
 | `POST /auth/sign-out` | 204, ending the session and removing its cookie |
 | `GET /auth/session` | 200 and the session, or 401 |
+| `POST /auth/send-verification` `{"return_to"?}` | 204, a link to verify the signed-in user's email sent; 401 when not signed in |
+| `GET /auth/verify-email?token=…` | the link in the email: the email verified, and a redirect to its `return_to` (or to `error_page?error=invalid_token`) |
+| `POST /auth/verify-email` `{"token"}` | 200 and the user; 400 when the link won't do |
+| `POST /auth/request-password-reset` `{"email"}` | 202, a reset link sent if the email has a user |
+| `POST /auth/reset-password` `{"token", "password"}` | 204, the password set and every session of the user ended; 400 when the link won't do, 422 when the password won't |
 
 A session answers as `{"user": {…}, "expires_at": "…", "token": "…"}`, the token
 only after signing up or in, for a client that sends it as a bearer token.
@@ -111,6 +122,55 @@ error in words.
 
 An unknown email and a wrong password give the same error and take as long, so
 nobody can find out which emails have accounts.
+
+## Verifying emails and resetting passwords
+
+tull doesn't send email. Give it functions that do, through whatever your
+program uses (an HTTP API such as Postmark's or Resend's, SMTP, or a log while
+developing). Each one is given an `EmailLink`: the user, the link to put in the
+email, and the token in the link.
+
+```fors
+fn send_verification(link: tull.EmailLink): Result[none, string] {
+  # send link.url to link.user.email; Err with why it couldn't
+}
+
+auth with(
+  url: "https://app.example.com/auth",
+  send_verification: send_verification,
+  send_reset: send_reset,
+  reset_page: "/reset-password",
+) -> auth
+```
+
+- **Verifying.** Signing up through the handler sends a link (with sign-up's
+  `return_to`), and `POST /auth/send-verification` sends another. The link
+  goes to the handler (`{url}/verify-email?token=…`), which marks the email
+  verified and redirects to `return_to`. A user whose email is verified can be
+  linked to a provider's account with the same email (see below). If sending
+  fails, the sign-up still works and the failure is logged.
+- **Resetting.** `POST /auth/request-password-reset` sends a link to
+  `reset_page` with `?token=…`. That page is yours: it asks for the new password
+  and posts it with the token to `/auth/reset-password`. Resetting also
+  verifies the email, since the link reached it. It ends every session of the
+  user, so whoever knew the old password is signed out. A user who has only
+  signed in through providers gets a password this way.
+
+A link works once and lasts `verify_hours` (24) or `reset_minutes` (60). A new
+link replaces the one before it, and a link stops working if the user's email
+changes. The store keeps only the token's hash.
+
+A reset requested for an email without an account answers the same way, and
+nothing is sent. Sending an email takes time, though, so that difference could
+show in how long the request takes. Have `send_reset` only queue the email,
+sending it on a channel to a task that does the sending, and it returns at once
+either way.
+
+Without the handler, `tull.send_verification_email(auth, user, return_to)`,
+`tull.verify_email(auth, token)`, `tull.request_password_reset(auth, email)` and
+`tull.reset_password(auth, token, password)` do the same. Since the
+`EmailLink` carries the token, the email can instead link to a page of your
+own that hands the token to these functions or to the JSON routes.
 
 ## Signing in through a provider
 
@@ -225,18 +285,22 @@ was wrong; `tull.describe_token_error` puts it in words for a 401.
 
 ## Other databases
 
-A store is anything implementing the three traits:
+A store is anything implementing the four traits:
 
 ```fors
 impl tull.UserStore for MyStore {
   fn create_user(store: MyStore, user: tull.User): Result[none, tull.StoreError] { … }
   fn user_by_id(store: MyStore, id: string): Result[tull.User?, tull.StoreError] { … }
   fn user_by_email(store: MyStore, email: string): Result[tull.User?, tull.StoreError] { … }
+  fn update_user(store: MyStore, user: tull.User): Result[none, tull.StoreError] { … }
 }
 ```
 
 `AccountStore` also finds an account by its provider and the provider's id for
-the user (`account_by_provider`). `create_user` and `create_account` give `Err(tull.Taken)` when the email, or
+the user (`account_by_provider`), and changes one (`update_account`, for a new
+password). `VerificationStore` keeps the links sent by email:
+`take_verification` gives the one with the token's hash and purpose *and
+removes it*, so a link works once (in SQL, `delete … returning *`). `create_user` and `create_account` give `Err(tull.Taken)` when the email, or
 the provider's account, is taken already.
 
 ## Using it

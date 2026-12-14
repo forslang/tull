@@ -1,0 +1,244 @@
+# Links sent by email: verifying an email and resetting a password, through
+# the functions and the handler. The emails "sent" go to a table, where the
+# tests read them.
+
+use pkg.tull
+use std.http
+use std.http.{Request, Response}
+use std.json
+use std.sqlite
+use std.strings
+
+struct Sent { kind: string, email: string, url: string, token: string }
+
+# An auth over a store in memory whose emails go to the mailbox, at
+# https://app.example.com/api/auth.
+fn fresh(mailbox: sqlite.Db): tull.Auth[tull.SqliteStore] {
+  mailbox >> sqlite.script("create table if not exists sent (kind text, email text, url text, token text)") >> expect("a table")
+  sqlite.memory() >> expect("a database") >> tull.sqlite_store >> expect("a store") >> tull.auth -> auth
+  auth with(url: "https://app.example.com/api/auth/", send_verification: mailer(mailbox, "verify"),
+    send_reset: mailer(mailbox, "reset"))
+}
+
+fn mailer(mailbox: sqlite.Db, kind: string): fn(tull.EmailLink): Result[none, string] {
+  fn(link) {
+    mailbox >> sqlite.execute("insert into sent values (?, ?, ?, ?)", (kind, link.user.email, link.url, link.token))
+      >> expect("sent") -> _
+    Ok(none)
+  }
+}
+
+fn failing(link: tull.EmailLink): Result[none, string] { Err("the mail server is down") }
+
+fn mailbox(): sqlite.Db { sqlite.memory() >> expect("a mailbox") }
+
+# The emails sent, oldest first.
+fn sent(mailbox: sqlite.Db): [Sent] {
+  mailbox >> sqlite.query("select * from sent order by rowid", none) -> found: Result[[Sent], sqlite.SqlError]
+  found >> expect("the emails")
+}
+
+fn last(mailbox: sqlite.Db): Sent {
+  mailbox >> sqlite.query_one("select * from sent order by rowid desc limit 1", none) -> found: Result[Sent?, sqlite.SqlError]
+  found >> expect("no error") >> expect("an email")
+}
+
+fn error_of[T](result: Result[T, tull.AuthError]): string {
+  result >> match {
+    Ok(_) { "worked" }
+    Err(error) { error >> tull.describe }
+  }
+}
+
+test "a link to verify an email verifies it, once" {
+  mailbox() -> box
+  fresh(box) -> auth
+  auth >> tull.sign_up("ada@example.com", "correct horse", none) >> expect("signed up") -> signed
+  auth >> tull.send_verification_email(signed.user, "/welcome") >> expect("sent")
+  box >> last -> email
+  email.kind >> assert_eq("verify")
+  email.email >> assert_eq("ada@example.com")
+  email.url >> assert_eq("https://app.example.com/api/auth/verify-email?return_to=%2Fwelcome&token={email.token}")
+  auth >> tull.verify_email(email.token) >> expect("verified") -> user
+  (user >> tull.is_verified) >> assert
+  auth.store >> tull.user_by_id(user.id) >> expect("no error") >> expect("a user") >> tull.is_verified >> assert
+  auth >> tull.verify_email(email.token) >> error_of >> assert_eq("the link is wrong, used already, or too old")
+}
+
+test "a verified user is sent nothing, and a new link replaces the old" {
+  mailbox() -> box
+  fresh(box) -> auth
+  auth >> tull.sign_up("ada@example.com", "correct horse", none) >> expect("signed up") -> signed
+  auth >> tull.send_verification_email(signed.user, none) >> expect("sent")
+  box >> last -> first
+  first.url >> assert_eq("https://app.example.com/api/auth/verify-email?token={first.token}")
+  auth >> tull.send_verification_email(signed.user, none) >> expect("sent")
+  box >> last -> second
+  auth >> tull.verify_email(first.token) >> error_of >> assert_eq("the link is wrong, used already, or too old")
+  auth >> tull.verify_email(second.token) >> expect("verified") -> user
+  auth >> tull.send_verification_email(user, none) >> expect("nothing to send")
+  box >> sent >> length >> assert_eq(2)
+}
+
+test "a link that has ended, or was sent to an email changed since, won't do" {
+  mailbox() -> box
+  fresh(box) -> auth
+  auth >> tull.sign_up("ada@example.com", "correct horse", none) >> expect("signed up") -> signed
+  auth with(verify_hours: 0) >> tull.send_verification_email(signed.user, none) >> expect("sent")
+  auth >> tull.verify_email(box >> last >> then e { e.token }) >> error_of
+    >> assert_eq("the link is wrong, used already, or too old")
+  auth >> tull.send_verification_email(signed.user, none) >> expect("sent")
+  auth.store >> tull.update_user(signed.user with(email: "ada@elsewhere.com")) >> expect("changed")
+  auth >> tull.verify_email(box >> last >> then e { e.token }) >> error_of
+    >> assert_eq("the link is wrong, used already, or too old")
+}
+
+test "a reset link sets the password, verifies the email and ends every session" {
+  mailbox() -> box
+  fresh(box) -> auth
+  auth >> tull.sign_up("ada@example.com", "correct horse", none) >> expect("signed up") -> signed
+  auth >> tull.request_password_reset("ADA@example.com ") >> expect("asked")
+  box >> last -> email
+  email.kind >> assert_eq("reset")
+  email.url >> assert_eq("https://app.example.com/reset-password?token={email.token}")
+  auth >> tull.reset_password(email.token, "short") >> error_of >> assert_eq("a password has 8 characters at least")
+  auth >> tull.reset_password(email.token, "battery staple") >> expect("reset") -> user
+  (user >> tull.is_verified) >> assert
+  auth >> tull.session(signed.token) >> expect("no error") >> assert_eq(none)
+  auth >> tull.sign_in("ada@example.com", "correct horse") >> error_of >> assert_eq("the email or the password is wrong")
+  auth >> tull.sign_in("ada@example.com", "battery staple") >> expect("signed in") -> _
+  auth >> tull.reset_password(email.token, "another staple") >> error_of
+    >> assert_eq("the link is wrong, used already, or too old")
+}
+
+test "a reset for an email without a user sends nothing, and says nothing" {
+  mailbox() -> box
+  fresh(box) -> auth
+  auth >> tull.request_password_reset("bob@example.com") >> expect("asked")
+  auth >> tull.request_password_reset("not an email") >> expect("asked")
+  box >> sent >> length >> assert_eq(0)
+}
+
+test "a link is for its purpose only" {
+  mailbox() -> box
+  fresh(box) -> auth
+  auth >> tull.sign_up("ada@example.com", "correct horse", none) >> expect("signed up") -> signed
+  auth >> tull.send_verification_email(signed.user, none) >> expect("sent")
+  auth >> tull.reset_password(box >> last >> then e { e.token }, "battery staple") >> error_of
+    >> assert_eq("the link is wrong, used already, or too old")
+  auth >> tull.verify_email(box >> last >> then e { e.token }) >> expect("still works") -> _
+}
+
+test "a user signing in through providers only gets a password by a reset" {
+  mailbox() -> box
+  fresh(box) -> auth
+  tull.ProviderUser(subject: "g-1", email: "ada@example.com", email_verified: true, name: none) -> who
+  auth >> tull.sign_in_as("google", who) >> expect("signed in") -> _
+  auth >> tull.request_password_reset("ada@example.com") >> expect("asked")
+  auth >> tull.reset_password(box >> last >> then e { e.token }, "battery staple") >> expect("reset") -> _
+  auth >> tull.sign_in("ada@example.com", "battery staple") >> expect("signed in") -> _
+}
+
+test "a reset page that is a URL is used as it is" {
+  mailbox() -> box
+  fresh(box) with(reset_page: "https://accounts.example.com/new-password?lang=sv") -> auth
+  auth >> tull.sign_up("ada@example.com", "correct horse", none) >> expect("signed up") -> _
+  auth >> tull.request_password_reset("ada@example.com") >> expect("asked")
+  box >> last -> email
+  email.url >> assert_eq("https://accounts.example.com/new-password?lang=sv&token={email.token}")
+}
+
+test "without a function to send them, no emails are sent" {
+  mailbox() -> box
+  fresh(box) with(send_verification: none, send_reset: none) -> auth
+  auth >> tull.sign_up("ada@example.com", "correct horse", none) >> expect("signed up") -> signed
+  auth >> tull.send_verification_email(signed.user, none) >> error_of
+    >> assert_eq("the email couldn't be sent: the auth has no send_verification")
+  auth >> tull.request_password_reset("ada@example.com") >> error_of
+    >> assert_eq("the email couldn't be sent: the auth has no send_reset")
+}
+
+# Through the handler.
+
+fn post(target: string, pairs: [(string, string)]): Request {
+  pairs >> std.lists.map(fn((name, value)) { (name, json.Text(value)) }) >> std.maps.from_entries >> json.Object
+    >> json.stringify >> then text { http.request(http.Post, target) with(body: text >> bytes) }
+}
+
+fn location(response: Response): string { response.headers >> get_or("location", "") }
+
+fn with_bearer(request: Request, token: string): Request {
+  request with(headers: request.headers >> set("authorization", "Bearer {token}"))
+}
+
+fn token_in(response: Response): string {
+  response.body >> std.binary.to_text ?? "" >> json.parse ?? json.Null >> json.field("token") ?? json.Null >> json.as_text
+    ?? ""
+}
+
+test "signing up emails a link, which verifies the email and sends the user on" {
+  mailbox() -> box
+  fresh(box) with(error_page: "/oops") -> auth
+  auth >> tull.handler -> handler
+  post("/auth/sign-up", [("email", "ada@example.com"), ("password", "correct horse"), ("return_to", "/welcome")])
+    >> handler -> signed
+  signed.status >> assert_eq(201)
+  box >> last -> email
+  email.url >> strings.starts_with("https://app.example.com/api/auth/verify-email?") >> assert
+  http.request(http.Get, "/auth/verify-email?return_to=%2Fwelcome&token={email.token}") >> handler -> opened
+  opened.status >> assert_eq(303)
+  opened >> location >> assert_eq("/welcome")
+  http.request(http.Get, "/auth/verify-email?token={email.token}") >> handler >> location >> assert_eq("/oops?error=invalid_token")
+  http.request(http.Get, "/auth/verify-email?token=x&return_to=https://evil.example") >> handler >> location
+    >> assert_eq("/oops?error=invalid_token")
+}
+
+test "sending a link to verify takes a signed-in user" {
+  mailbox() -> box
+  fresh(box) -> auth
+  auth >> tull.handler -> handler
+  post("/auth/send-verification", []) >> handler >> then r { r.status } >> assert_eq(401)
+  post("/auth/sign-up", [("email", "ada@example.com"), ("password", "correct horse")]) >> handler >> token_in -> token
+  post("/auth/send-verification", []) >> with_bearer(token) >> handler >> then r { r.status } >> assert_eq(204)
+  box >> sent >> length >> assert_eq(2)
+  post("/auth/verify-email", [("token", box >> last >> then e { e.token })]) >> handler -> verified
+  verified.status >> assert_eq(200)
+  (verified.body >> std.binary.to_text ?? "" >> strings.contains("\"email_verified_at\":\"")) >> assert
+  post("/auth/verify-email", [("token", "made up")]) >> handler >> then r { r.status } >> assert_eq(400)
+}
+
+test "resetting a password through the handler" {
+  mailbox() -> box
+  fresh(box) -> auth
+  auth >> tull.handler -> handler
+  post("/auth/sign-up", [("email", "ada@example.com"), ("password", "correct horse")]) >> handler -> _
+  post("/auth/request-password-reset", [("email", "bob@example.com")]) >> handler >> then r { r.status } >> assert_eq(202)
+  post("/auth/request-password-reset", [("email", "ada@example.com")]) >> handler >> then r { r.status } >> assert_eq(202)
+  box >> last -> email
+  email.kind >> assert_eq("reset")
+  post("/auth/reset-password", [("token", email.token), ("password", "short")]) >> handler >> then r { r.status }
+    >> assert_eq(422)
+  post("/auth/reset-password", [("token", email.token), ("password", "battery staple")]) >> handler -> reset
+  reset.status >> assert_eq(204)
+  post("/auth/sign-in", [("email", "ada@example.com"), ("password", "battery staple")]) >> handler >> then r { r.status }
+    >> assert_eq(200)
+  post("/auth/reset-password", [("token", email.token), ("password", "battery staple")]) >> handler >> then r { r.status }
+    >> assert_eq(400)
+}
+
+test "the routes sending emails are 404s without a function to send them" {
+  mailbox() -> box
+  fresh(box) with(send_verification: none, send_reset: none) >> tull.handler -> handler
+  post("/auth/sign-up", [("email", "ada@example.com"), ("password", "correct horse")]) >> handler -> signed
+  signed.status >> assert_eq(201)
+  post("/auth/send-verification", []) >> with_bearer(signed >> token_in) >> handler >> then r { r.status } >> assert_eq(404)
+  post("/auth/request-password-reset", [("email", "ada@example.com")]) >> handler >> then r { r.status } >> assert_eq(404)
+}
+
+test "an email that can't be sent doesn't stop signing up" {
+  mailbox() -> box
+  fresh(box) with(send_verification: failing) >> tull.handler -> handler
+  post("/auth/sign-up", [("email", "ada@example.com"), ("password", "correct horse")]) >> handler -> signed
+  signed.status >> assert_eq(201)
+  post("/auth/send-verification", []) >> with_bearer(signed >> token_in) >> handler >> then r { r.status } >> assert_eq(500)
+}

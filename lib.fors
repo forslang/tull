@@ -1,12 +1,13 @@
 # Authentication for Fors programs: accounts with email and password, or
 # signed in through an OpenID Connect provider, sessions kept in a cookie
-# (or sent as a bearer token), signing out here or everywhere, and an HTTP
-# handler answering sign-up, sign-in, sign-out and the current session as
-# JSON.
+# (or sent as a bearer token), signing out here or everywhere, links sent by
+# email to verify an address or reset a password, and an HTTP handler
+# answering all of it as JSON.
 #
-# Users, accounts and sessions are kept by a store, whichever database it
-# uses, through the traits UserStore, AccountStore and SessionStore;
-# `sqlite_store` keeps them in SQLite (`sqlite.memory()` for tests).
+# Users, accounts, sessions and the links sent are kept by a store,
+# whichever database it uses, through the traits UserStore, AccountStore,
+# SessionStore and VerificationStore; `sqlite_store` keeps them in SQLite
+# (`sqlite.memory()` for tests).
 #
 # ```fors
 # sqlite.open("app.db")? >> tull.sqlite_store? >> tull.auth -> auth
@@ -68,6 +69,25 @@ pub struct Session {
   expires_at: Timestamp
 }
 
+# A link sent by email, as the store keeps it: the SHA-256 hash of its token
+# (the token itself is only in the email), whose it is, what it is for
+# (`verify_email` or `reset_password`), the email it was sent to, and until
+# when it works.
+pub struct Verification {
+  token_hash: bytes
+  user_id: string
+  purpose: string
+  email: string
+  created_at: Timestamp
+  expires_at: Timestamp
+}
+
+# A link for an auth's `send_verification` or `send_reset` to email: whom
+# to, the link, and the token in it, for a program whose emails link to a
+# page of its own that hands the token to `verify_email` or
+# `reset_password`.
+pub struct EmailLink { user: User, url: string, token: string }
+
 # Why a store couldn't do something: what it was asked to add is there
 # already (an email, an account), or anything else, said in words.
 pub enum StoreError { Taken, Failed(message: string) }
@@ -77,6 +97,7 @@ pub trait UserStore {
   fn create_user(store: Self, user: User): Result[none, StoreError]
   fn user_by_id(store: Self, id: string): Result[User?, StoreError]
   fn user_by_email(store: Self, email: string): Result[User?, StoreError]
+  fn update_user(store: Self, user: User): Result[none, StoreError]
 }
 
 # Keeps the ways users sign in. `create_account` is Taken when the
@@ -85,6 +106,8 @@ pub trait AccountStore {
   fn create_account(store: Self, account: Account): Result[none, StoreError]
   fn account_of(store: Self, user_id: string, provider: string): Result[Account?, StoreError]
   fn account_by_provider(store: Self, provider: string, provider_account_id: string): Result[Account?, StoreError]
+  # Changes the account with the same provider and provider_account_id.
+  fn update_account(store: Self, account: Account): Result[none, StoreError]
 }
 
 # Keeps sessions, by their token's hash.
@@ -96,12 +119,30 @@ pub trait SessionStore {
   fn delete_sessions_of(store: Self, user_id: string): Result[none, StoreError]
 }
 
+# Keeps the links sent by email, by their token's hash. `take_verification`
+# gives the one with the hash and purpose and removes it, so a link works
+# once.
+pub trait VerificationStore {
+  fn create_verification(store: Self, verification: Verification): Result[none, StoreError]
+  fn take_verification(store: Self, token_hash: bytes, purpose: string): Result[Verification?, StoreError]
+  fn delete_verifications_of(store: Self, user_id: string, purpose: string): Result[none, StoreError]
+}
+
 # How authentication is set up: the store, the cookie the session token
 # goes in (`secure_cookie` sends it over HTTPS only), how many days a
 # session lasts (renewed once half of it has passed while it is used), the
 # shortest password, the path `handler` answers under, the providers users
 # can sign in through, and the page a sign-in through one that fails sends
 # them to (with `?error=` and why).
+#
+# Emails are the program's to send: `send_verification` and `send_reset`
+# are given the link to email (none: no such emails, and the handler's
+# routes sending them are 404s). `url` is the handler's address as browsers
+# see it (`https://app.example.com/auth`), which links to verify an email
+# go to; links to reset a password go to `reset_page`, the program's page
+# for choosing a new one (a path on `url`'s site, or a whole URL), with
+# `?token=`. A link to verify works for `verify_hours`, one to reset for
+# `reset_minutes`.
 pub struct Auth[S] {
   store: S
   cookie: string = "tull_session"
@@ -111,6 +152,12 @@ pub struct Auth[S] {
   base: string = "/auth"
   providers: [Provider] = []
   error_page: string = "/"
+  url: string = ""
+  send_verification: (fn(EmailLink): Result[none, string])? = none
+  send_reset: (fn(EmailLink): Result[none, string])? = none
+  reset_page: string = "/reset-password"
+  verify_hours: int = 24
+  reset_minutes: int = 60
 }
 
 # Authentication over the store, with the defaults; `with` changes them:
@@ -133,6 +180,10 @@ pub enum AuthError {
   UnknownProvider
   # Signing in through a provider failed; the reason says how.
   ProviderFailed(reason: string)
+  # A link sent by email is wrong, used already, or too old.
+  InvalidToken
+  # An email couldn't be sent; the reason says why.
+  CannotSend(reason: string)
   # The store failed.
   Store(error: StoreError)
 }
@@ -146,6 +197,8 @@ pub fn describe(error: AuthError): string {
     WrongCredentials { "the email or the password is wrong" }
     UnknownProvider { "there is no such provider to sign in through" }
     ProviderFailed(reason) { "signing in through the provider failed: {reason}" }
+    InvalidToken { "the link is wrong, used already, or too old" }
+    CannotSend(reason) { "the email couldn't be sent: {reason}" }
     Store(error: Taken) { "the store already holds this" }
     Store(error: Failed(message)) { "the store failed: {message}" }
   }
@@ -354,6 +407,113 @@ pub fn sign_out_everywhere[S: SessionStore](auth: Auth[S], user_id: string): Res
   auth.store >> delete_sessions_of(user_id) >> results.map_error(Store)
 }
 
+# Emails the user a link showing their email is theirs, through the auth's
+# `send_verification`; it lasts `verify_hours`, and one sent before stops
+# working. Opening it (see `handler`) sends them on to `return_to`, a path
+# on this site. A user whose email is verified is sent nothing.
+pub fn send_verification_email[S: VerificationStore](auth: Auth[S], user: User, return_to: string?): Result[none, AuthError] {
+  auth.send_verification ?? return Err(CannotSend(reason: "the auth has no send_verification")) -> send
+  if user >> is_verified { return Ok(none) }
+  auth >> new_link(user, "verify_email", durations.hours(auth.verify_hours))? -> token
+  ["token": token] -> parameters
+  if return_to -> path { parameters >> set("return_to", path >> safe_path) } else { parameters } -> parameters
+  "{auth >> handler_url}/verify-email?{parameters >> http.query}" -> url
+  send(EmailLink(user: user, url: url, token: token)) >> results.map_error(fn(reason) { CannotSend(reason: reason) })
+}
+
+# Marks the email of the user a verification link was sent to as theirs,
+# with the link's token, which then stops working. Gives the user.
+pub fn verify_email[S: UserStore + VerificationStore](auth: Auth[S], token: string): Result[User, AuthError] {
+  auth >> take_link(token, "verify_email")? -> user
+  if user >> is_verified { return Ok(user) }
+  timestamps.now() -> now
+  user with(email_verified_at: now, updated_at: now) -> verified
+  auth.store >> update_user(verified) >> results.map_error(Store)?
+  Ok(verified)
+}
+
+# Emails a link for choosing a new password to the user with the email,
+# through the auth's `send_reset`; it lasts `reset_minutes`, and one sent
+# before stops working. An email without a user is sent nothing, and that
+# isn't said, so nobody learns which emails have accounts; but sending
+# takes time, so a `send_reset` that only queues the email (on a channel to
+# a task sending it) keeps that from showing in how long this takes.
+pub fn request_password_reset[S: UserStore + VerificationStore](auth: Auth[S], email: string): Result[none, AuthError] {
+  auth.send_reset ?? return Err(CannotSend(reason: "the auth has no send_reset")) -> send
+  email >> normal_email ?? return Ok(none) -> address
+  auth.store >> user_by_email(address) >> results.map_error(Store)? -> found
+  found ?? return Ok(none) -> user
+  auth >> new_link(user, "reset_password", durations.minutes(auth.reset_minutes))? -> token
+  if auth.reset_page >> strings.starts_with("/") { (auth >> handler_url >> origin) ++ auth.reset_page } else { auth.reset_page }
+    -> page
+  if page >> strings.contains("?") { "&" } else { "?" } -> joiner
+  "{page}{joiner}{["token": token] >> http.query}" -> url
+  send(EmailLink(user: user, url: url, token: token)) >> results.map_error(fn(reason) { CannotSend(reason: reason) })
+}
+
+# Sets the password of the user a reset link was sent to, with the link's
+# token, which then stops working: their password account's (made if they
+# had none, signing in through providers only). The link came to their
+# email, so that is verified too; and every session of theirs ends, so
+# whoever knew the old password is signed out. Gives the user.
+pub fn reset_password[S: UserStore + AccountStore + SessionStore + VerificationStore](auth: Auth[S], token: string,
+  password: string): Result[User, AuthError] {
+  if auth >> password_problem(password) -> reason { return Err(WeakPassword(reason: reason)) }
+  auth >> take_link(token, "reset_password")? -> user
+  password >> crypto.hash_password -> hash
+  timestamps.now() -> now
+  auth.store >> account_of(user.id, "password") >> results.map_error(Store)? -> account
+  if account -> a {
+    auth.store >> update_account(a with(password_hash: hash)) >> results.map_error(Store)?
+  } else {
+    Account(user_id: user.id, provider: "password", provider_account_id: user.id, password_hash: hash, created_at: now)
+      -> made
+    auth.store >> create_account(made) >> results.map_error(Store)?
+  }
+  if user >> is_verified { user } else { user with(email_verified_at: now, updated_at: now) } -> updated
+  if updated != user { auth.store >> update_user(updated) >> results.map_error(Store)? }
+  auth.store >> delete_sessions_of(user.id) >> results.map_error(Store)?
+  Ok(updated)
+}
+
+# Makes a link's token for the user, for the purpose, lasting as long as
+# given, in place of any made before for it; the store keeps its hash.
+fn new_link[S: VerificationStore](auth: Auth[S], user: User, purpose: string, life: durations.Duration): Result[string, AuthError] {
+  32 >> crypto.random_bytes >> binary.to_base64url -> token
+  timestamps.now() -> now
+  auth.store >> delete_verifications_of(user.id, purpose) >> results.map_error(Store)?
+  Verification(token_hash: token >> hash_token, user_id: user.id, purpose: purpose, email: user.email, created_at: now,
+    expires_at: now >> timestamps.add(life)) -> made
+  auth.store >> create_verification(made) >> results.map_error(Store)?
+  Ok(token)
+}
+
+# The user a link's token was made for, for the purpose, using it up: an
+# InvalidToken when there is no such link, it has ended, or the user's email
+# isn't the one it was sent to any more.
+fn take_link[S: UserStore + VerificationStore](auth: Auth[S], token: string, purpose: string): Result[User, AuthError] {
+  auth.store >> take_verification(token >> hash_token, purpose) >> results.map_error(Store)? -> found
+  found ?? return Err(InvalidToken) -> link
+  if link.expires_at <= timestamps.now() { return Err(InvalidToken) }
+  auth.store >> user_by_id(link.user_id) >> results.map_error(Store)? -> user
+  user ?? return Err(InvalidToken) -> owner
+  if owner.email != link.email { return Err(InvalidToken) }
+  Ok(owner)
+}
+
+# The handler's address, for links: the auth's `url`, else its `base`.
+fn handler_url[S](auth: Auth[S]): string {
+  if auth.url == "" { auth.base } else { auth.url } -> url
+  if url >> strings.ends_with("/") { url >> slice(0..(url >> length) - 1) } else { url }
+}
+
+# The scheme and host of a URL (`https://app.example.com`), or "" for a path.
+fn origin(url: string): string {
+  url >> strings.split_once("://") ?? return "" -> (scheme, rest)
+  rest >> strings.split("/") >> std.lists.first ?? rest -> host
+  "{scheme}://{host}"
+}
+
 # The response, setting the session's cookie. The cookie lasts as long as
 # browsers let one (400 days); when the session ends is the store's to say.
 pub fn with_session[S](response: Response, auth: Auth[S], signed: SignedIn): Response {
@@ -366,8 +526,21 @@ pub fn without_session[S](response: Response, auth: Auth[S]): Response {
   response >> http.without_cookie(auth.cookie, "/")
 }
 
-# What sign-up takes, as JSON.
-struct SignUpBody: json.Jsonable { email: string, password: string, name: string? = none }
+# What sign-up takes, as JSON; `return_to` is where the link to verify the
+# email sends the user.
+struct SignUpBody: json.Jsonable { email: string, password: string, name: string? = none, return_to: string? = none }
+
+# What sending a link to verify takes, as JSON (all of it optional).
+struct SendVerificationBody: json.Jsonable { return_to: string? = none }
+
+# What verifying an email takes, as JSON.
+struct TokenBody: json.Jsonable { token: string }
+
+# What asking for a password reset takes, as JSON.
+struct ResetRequestBody: json.Jsonable { email: string }
+
+# What resetting a password takes, as JSON.
+struct ResetBody: json.Jsonable { token: string, password: string }
 
 # What sign-in takes, as JSON.
 struct SignInBody: json.Jsonable { email: string, password: string }
@@ -396,11 +569,26 @@ struct Problem: json.Jsonable { title: string, status: int, detail: string }
 # - `GET /auth/callback/{provider}`, where the provider sends the user
 #   back: signed in, and a redirect to the path they came from; when it
 #   fails, a redirect to the auth's `error_page` with `?error=` and
-#   `provider_failed`, `email_taken`, `unknown_provider` or `server_error`.
+#   `provider_failed`, `email_taken`, `unknown_provider` or `server_error`;
+# - `POST /auth/send-verification` with `{"return_to"?}`, signed in: 204,
+#   having emailed a link to verify the user's email (401 when not signed
+#   in); signing up sends one too, with sign-up's `return_to`;
+# - `GET /auth/verify-email?token=…&return_to=/path`, the link emailed:
+#   the email verified and a redirect to the path; when the link won't do,
+#   a redirect to the `error_page` with `?error=invalid_token`;
+# - `POST /auth/verify-email` with `{"token"}`: 200 and the user (400 when
+#   the link won't do), for a link to a page of the program's own;
+# - `POST /auth/request-password-reset` with `{"email"}`: 202, having
+#   emailed a link to reset the password if the email has a user (whether it
+#   has isn't said);
+# - `POST /auth/reset-password` with `{"token", "password"}`, from the
+#   reset page: 204, the password set and every session of the user ended
+#   (400 when the link won't do, 422 when the password won't).
 #
-# Anything else under the base is a 404. Route the base's requests to it:
-# `router >> http.route("/auth/*rest", tull.handler(auth))`.
-pub fn handler[S: UserStore + AccountStore + SessionStore](auth: Auth[S]): http.Handler {
+# The routes sending emails are 404s while the auth has no function to
+# send them. Anything else under the base is a 404. Route the base's
+# requests to it: `router >> http.route("/auth/*rest", tull.handler(auth))`.
+pub fn handler[S: UserStore + AccountStore + SessionStore + VerificationStore](auth: Auth[S]): http.Handler {
   auth.base >> strings.split("/") >> for part { if part != "" { part } } -> base
   fn(request) {
     if request.segments >> slice(0..(base >> length)) != base { return http.not_found() }
@@ -408,7 +596,14 @@ pub fn handler[S: UserStore + AccountStore + SessionStore](auth: Auth[S]): http.
     (request.method, rest) >> match {
       (http.Post, ["sign-up"]) {
         request >> http.body_json ?? return bad_body() -> body: SignUpBody
-        auth >> sign_up(body.email, body.password, body.name) >> answer_signed(auth, 201)
+        auth >> sign_up(body.email, body.password, body.name) -> result
+        if auth.send_verification != none {
+          result >> match {
+            Ok(signed) { auth >> send_verification_logged(signed.user, body.return_to) }
+            Err(_) {}
+          }
+        }
+        result >> answer_signed(auth, 201)
       }
       (http.Post, ["sign-in"]) {
         request >> http.body_json ?? return bad_body() -> body: SignInBody
@@ -429,7 +624,7 @@ pub fn handler[S: UserStore + AccountStore + SessionStore](auth: Auth[S]): http.
             if found -> signed {
               SessionAnswer(user: signed.user, expires_at: signed.session.expires_at) >> http.json
             } else {
-              Problem(title: "Unauthorized", status: 401, detail: "not signed in") >> problem
+              unauthorized()
             }
           }
           Err(error) { error >> error_answer }
@@ -453,16 +648,75 @@ pub fn handler[S: UserStore + AccountStore + SessionStore](auth: Auth[S]): http.
               ProviderFailed { "provider_failed" }
               _ { "server_error" }
             } -> code
-            if auth.error_page >> strings.contains("?") { "&" } else { "?" } -> joiner
-            http.redirect("{auth.error_page}{joiner}error={code}")
+            auth >> error_redirect(code)
           }
         } -> answer
         auth.providers >> std.lists.find(fn(p) { p.id == provider }) ?>> flow_path ?? auth.base -> path
         answer >> http.without_cookie(auth >> flow_cookie, path)
       }
+      (http.Post, ["send-verification"]) {
+        if auth.send_verification == none { return http.not_found() }
+        request >> http.body_json ?? SendVerificationBody() -> body: SendVerificationBody
+        request >> signed_in(auth) >> match {
+          Ok(found) { found }
+          Err(error) { return error >> error_answer }
+        } -> found
+        found ?? return unauthorized() -> signed
+        auth >> send_verification_email(signed.user, body.return_to) >> match {
+          Ok(_) { http.Response(status: 204) }
+          Err(error) { error >> error_answer }
+        }
+      }
+      (http.Get, ["verify-email"]) {
+        auth >> verify_email(request.query >> get("token") ?? "") >> match {
+          Ok(_) { http.redirect(request.query >> get("return_to") >> safe_path) }
+          Err(InvalidToken) { auth >> error_redirect("invalid_token") }
+          Err(error) {
+            log.error_with("verifying an email failed", [log.field("error", error >> describe)])
+            auth >> error_redirect("server_error")
+          }
+        }
+      }
+      (http.Post, ["verify-email"]) {
+        request >> http.body_json ?? return bad_body() -> body: TokenBody
+        auth >> verify_email(body.token) >> match {
+          Ok(user) { user >> http.json }
+          Err(error) { error >> error_answer }
+        }
+      }
+      (http.Post, ["request-password-reset"]) {
+        if auth.send_reset == none { return http.not_found() }
+        request >> http.body_json ?? return bad_body() -> body: ResetRequestBody
+        auth >> request_password_reset(body.email) >> match {
+          Ok(_) { http.Response(status: 202) }
+          Err(error) { error >> error_answer }
+        }
+      }
+      (http.Post, ["reset-password"]) {
+        request >> http.body_json ?? return bad_body() -> body: ResetBody
+        auth >> reset_password(body.token, body.password) >> match {
+          Ok(_) { http.Response(status: 204) >> without_session(auth) }
+          Err(error) { error >> error_answer }
+        }
+      }
       _ { http.not_found() }
     }
   }
+}
+
+# Emails the user a link to verify, logging it when that fails (signing up
+# still works).
+fn send_verification_logged[S: VerificationStore](auth: Auth[S], user: User, return_to: string?) {
+  auth >> send_verification_email(user, return_to) >> match {
+    Ok(_) {}
+    Err(error) { log.error_with("sending a link to verify an email failed", [log.field("error", error >> describe)]) }
+  }
+}
+
+# A redirect to the auth's error page, with `?error=` and the code.
+fn error_redirect[S](auth: Auth[S], code: string): Response {
+  if auth.error_page >> strings.contains("?") { "&" } else { "?" } -> joiner
+  http.redirect("{auth.error_page}{joiner}error={code}")
 }
 
 # A sign-up's or sign-in's answer: the session, with its cookie, or the
@@ -477,7 +731,8 @@ fn answer_signed[S](result: Result[SignedIn, AuthError], auth: Auth[S], status: 
   }
 }
 
-# An error's answer, as a problem with its status.
+# An error's answer, as a problem with its status; one that is the server's
+# fault is logged, and its answer says no more.
 fn error_answer(error: AuthError): Response {
   error >> match {
     EmailTaken { 409 }
@@ -486,11 +741,16 @@ fn error_answer(error: AuthError): Response {
     WrongCredentials { 401 }
     UnknownProvider { 404 }
     ProviderFailed { 401 }
+    InvalidToken { 400 }
+    CannotSend { 500 }
     Store { 500 }
   } -> status
+  if status == 500 { log.error_with("an authentication request failed", [log.field("error", error >> describe)]) }
   Problem(title: if status == 500 { "Internal Server Error" } else { "Request failed" }, status: status,
     detail: if status == 500 { "something went wrong" } else { error >> describe }) >> problem
 }
+
+fn unauthorized(): Response { Problem(title: "Unauthorized", status: 401, detail: "not signed in") >> problem }
 
 fn bad_body(): Response {
   Problem(title: "Bad Request", status: 400, detail: "the body isn't the JSON this takes") >> problem
@@ -530,8 +790,8 @@ fn password_problem[S](auth: Auth[S], password: string): string? {
 # has no account, so that takes as long as a wrong password.
 "$argon2id$v=19$m=19456,t=2,p=1$Vv5cUlKoW1xfuBYUYDGV6g$cK5mdwWFo5Fu+aB9syZpfGSP26g78Dd80VDZC8m5BFg" -> unknown_user
 
-# Users, accounts and sessions kept in SQLite, in the tables `tull_users`,
-# `tull_accounts` and `tull_sessions`.
+# Users, accounts, sessions and the links sent kept in SQLite, in the tables
+# `tull_users`, `tull_accounts`, `tull_sessions` and `tull_verifications`.
 pub struct SqliteStore { db: sqlite.Db }
 
 # A store over the database, making its tables when they aren't there:
@@ -564,6 +824,15 @@ pub fn sqlite_store(db: sqlite.Db): Result[SqliteStore, sqlite.SqlError] {
       expires_at text not null
     );
     create index if not exists tull_sessions_user on tull_sessions(user_id);
+    create table if not exists tull_verifications (
+      token_hash blob primary key,
+      user_id text not null references tull_users(id) on delete cascade,
+      purpose text not null,
+      email text not null,
+      created_at text not null,
+      expires_at text not null
+    );
+    create index if not exists tull_verifications_user on tull_verifications(user_id, purpose);
     """)?
   Ok(SqliteStore(db: db))
 }
@@ -592,6 +861,12 @@ impl UserStore for SqliteStore {
     store.db >> sqlite.query_one("select * from tull_users where email = ?", email) -> found: Result[User?, sqlite.SqlError]
     found >> stored
   }
+
+  fn update_user(store: SqliteStore, user: User): Result[none, StoreError] {
+    store.db >> sqlite.execute("update tull_users set email = ?, name = ?, email_verified_at = ?, updated_at = ? where id = ?",
+      (user.email, user.name, user.email_verified_at, user.updated_at, user.id)) >> stored?
+    Ok(none)
+  }
 }
 
 impl AccountStore for SqliteStore {
@@ -613,6 +888,13 @@ impl AccountStore for SqliteStore {
     store.db >> sqlite.query_one("select * from tull_accounts where provider = ? and provider_account_id = ?",
       (provider, provider_account_id)) -> found: Result[Account?, sqlite.SqlError]
     found >> stored
+  }
+
+  fn update_account(store: SqliteStore, account: Account): Result[none, StoreError] {
+    store.db >> sqlite.execute(
+      "update tull_accounts set password_hash = ? where provider = ? and provider_account_id = ?",
+      (account.password_hash, account.provider, account.provider_account_id)) >> stored?
+    Ok(none)
   }
 }
 
@@ -643,6 +925,28 @@ impl SessionStore for SqliteStore {
 
   fn delete_sessions_of(store: SqliteStore, user_id: string): Result[none, StoreError] {
     store.db >> sqlite.execute("delete from tull_sessions where user_id = ?", user_id) >> stored?
+    Ok(none)
+  }
+}
+
+impl VerificationStore for SqliteStore {
+  fn create_verification(store: SqliteStore, verification: Verification): Result[none, StoreError] {
+    store.db >> sqlite.execute(
+      "insert into tull_verifications (token_hash, user_id, purpose, email, created_at, expires_at) values (?, ?, ?, ?, ?, ?)",
+      (verification.token_hash, verification.user_id, verification.purpose, verification.email, verification.created_at,
+        verification.expires_at)) >> stored?
+    Ok(none)
+  }
+
+  fn take_verification(store: SqliteStore, token_hash: bytes, purpose: string): Result[Verification?, StoreError] {
+    store.db >> sqlite.query_one("delete from tull_verifications where token_hash = ? and purpose = ? returning *",
+      (token_hash, purpose)) -> found: Result[Verification?, sqlite.SqlError]
+    found >> stored
+  }
+
+  fn delete_verifications_of(store: SqliteStore, user_id: string, purpose: string): Result[none, StoreError] {
+    store.db >> sqlite.execute("delete from tull_verifications where user_id = ? and purpose = ?", (user_id, purpose))
+      >> stored?
     Ok(none)
   }
 }
