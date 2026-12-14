@@ -113,7 +113,7 @@ issuer >> tull.discover? -> keys
 
 struct Caller: json.Jsonable { sub: string, scope: string? = none }
 
-request >> tull.token_of(auth) ?? "" >> tull.verify_token(keys, issuer) -> caller: Result[Caller, tull.TokenError]
+request >> tull.bearer ?? "" >> tull.verify_token(keys, issuer) -> caller: Result[Caller, tull.TokenError]
 ```
 
 `tull.discover` reads the provider's discovery document

@@ -132,3 +132,9 @@ test "an issuer's keys are found through its discovery document" {
   requests >> std.lists.map(fn(r) { r.path }) >> assert_eq(["/.well-known/openid-configuration", "/jwks", "/jwks",
     "/nowhere/.well-known/openid-configuration"])
 }
+
+test "a bearer token is read from its header" {
+  http.request(http.Get, "/") with(headers: ["authorization": "Bearer abc.def.ghi"]) >> tull.bearer >> assert_eq("abc.def.ghi")
+  http.request(http.Get, "/") with(headers: ["authorization": "Basic abc"]) >> tull.bearer >> assert_eq(none)
+  http.request(http.Get, "/") >> tull.bearer >> assert_eq(none)
+}

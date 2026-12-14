@@ -223,6 +223,11 @@ pub fn signed_in[S: UserStore + SessionStore](request: Request, auth: Auth[S]): 
 pub fn token_of[S](request: Request, auth: Auth[S]): string? {
   request >> http.cookies >> get(auth.cookie) -> cookie
   if cookie -> found { if found != "" { return found } }
+  request >> bearer
+}
+
+# The token a request sends as `Authorization: Bearer …`, or none.
+pub fn bearer(request: Request): string? {
   request >> http.header("authorization") ?? return none -> header
   if header >> strings.starts_with("Bearer ") { header >> slice(7..) >> strings.trim } else { none }
 }
