@@ -1,0 +1,6 @@
+Project(
+  name: "tull_tests",
+  dependencies: [
+    "tull": Dependency(path: ".."),
+  ],
+)

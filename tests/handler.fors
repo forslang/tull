@@ -1,0 +1,105 @@
+# The JSON endpoints tull.handler answers, with cookies and bearer tokens.
+
+use pkg.tull
+use std.http
+use std.http.{Request, Response}
+use std.json
+use std.sqlite
+use std.strings
+
+fn fresh(): http.Handler {
+  sqlite.memory() >> expect("a database") >> tull.sqlite_store >> expect("a store") >> tull.auth >> tull.handler
+}
+
+fn post(target: string, body: string): Request { http.request(http.Post, target) with(body: body >> bytes) }
+
+# A POST of a JSON object of the pairs.
+fn post_json(target: string, pairs: [(string, string)]): Request {
+  pairs >> std.lists.map(fn((name, value)) { (name, json.Text(value)) }) >> std.maps.from_entries >> json.Object
+    >> json.stringify >> then text { post(target, text) }
+}
+
+fn body(response: Response): string { response.body >> std.binary.to_text ?? "" }
+
+fn field(response: Response, path: [string]): string {
+  response >> body >> json.parse ?? json.Null -> document
+  path >> std.lists.fold(document, fn(at, name) { at >> json.field(name) ?? json.Null }) >> json.as_text ?? "?"
+}
+
+# The session token the response's cookie sets, or "" when it sets none.
+fn cookie_token(response: Response): string {
+  response.headers >> get_or("set-cookie", "") >> strings.split(";") >> std.lists.first ?? "" -> pair
+  if pair >> strings.starts_with("tull_session=") { pair >> slice(13..) } else { "" }
+}
+
+fn with_cookie(request: Request, token: string): Request {
+  request with(headers: request.headers >> set("cookie", "theme=dark; tull_session={token}"))
+}
+
+test "signing up answers 201 with the session and sets its cookie" {
+  fresh() -> handler
+  post_json("/auth/sign-up", [("email", "ada@example.com"), ("password", "correct horse"), ("name", "Ada")]) >> handler -> response
+  response.status >> assert_eq(201)
+  response >> field(["user", "email"]) >> assert_eq("ada@example.com")
+  response >> field(["user", "name"]) >> assert_eq("Ada")
+  response >> cookie_token -> token
+  (token != "") >> assert
+  response >> field(["token"]) >> assert_eq(token)
+  response.headers >> get_or("set-cookie", "") -> cookie
+  (cookie >> strings.contains("HttpOnly") && cookie >> strings.contains("Secure") && cookie >> strings.contains("SameSite=Lax")) >> assert
+}
+
+test "the session is read from the cookie or a bearer token" {
+  fresh() -> handler
+  post_json("/auth/sign-up", [("email", "ada@example.com"), ("password", "correct horse")]) >> handler >> cookie_token -> token
+  http.request(http.Get, "/auth/session") >> with_cookie(token) >> handler -> by_cookie
+  by_cookie.status >> assert_eq(200)
+  by_cookie >> field(["user", "email"]) >> assert_eq("ada@example.com")
+  http.request(http.Get, "/auth/session") -> plain
+  plain with(headers: ["authorization": "Bearer {token}"]) >> handler -> by_bearer
+  by_bearer.status >> assert_eq(200)
+  plain >> handler -> without
+  without.status >> assert_eq(401)
+  without.headers >> get_or("content-type", "") >> assert_eq("application/problem+json")
+}
+
+test "signing out ends the session and removes the cookie" {
+  fresh() -> handler
+  post_json("/auth/sign-up", [("email", "ada@example.com"), ("password", "correct horse")]) >> handler >> cookie_token -> token
+  post("/auth/sign-out", "") >> with_cookie(token) >> handler -> out
+  out.status >> assert_eq(204)
+  (out.headers >> get_or("set-cookie", "") >> strings.contains("Max-Age=0")) >> assert
+  http.request(http.Get, "/auth/session") >> with_cookie(token) >> handler >> then r { r.status } >> assert_eq(401)
+}
+
+test "signing in answers with a new session, or 401" {
+  fresh() -> handler
+  post_json("/auth/sign-up", [("email", "ada@example.com"), ("password", "correct horse")]) >> handler -> _
+  post_json("/auth/sign-in", [("email", "ada@example.com"), ("password", "correct horse")]) >> handler -> good
+  good.status >> assert_eq(200)
+  (good >> cookie_token != "") >> assert
+  post_json("/auth/sign-in", [("email", "ada@example.com"), ("password", "wrong horse")]) >> handler -> bad
+  bad.status >> assert_eq(401)
+  bad >> field(["detail"]) >> assert_eq("the email or the password is wrong")
+  bad >> cookie_token >> assert_eq("")
+}
+
+test "a request that won't do gets its status" {
+  fresh() -> handler
+  post_json("/auth/sign-up", [("email", "ada@example.com"), ("password", "correct horse")]) >> handler -> _
+  post_json("/auth/sign-up", [("email", "ada@example.com"), ("password", "correct horse")]) >> handler >> then r { r.status }
+    >> assert_eq(409)
+  post_json("/auth/sign-up", [("email", "bob@example.com"), ("password", "short")]) >> handler >> then r { r.status } >> assert_eq(422)
+  post("/auth/sign-up", "not json") >> handler >> then r { r.status } >> assert_eq(400)
+  http.request(http.Get, "/auth/sign-up") >> handler >> then r { r.status } >> assert_eq(404)
+  http.request(http.Get, "/elsewhere") >> handler >> then r { r.status } >> assert_eq(404)
+}
+
+test "the handler answers under its base" {
+  sqlite.memory() >> expect("a database") >> tull.sqlite_store >> expect("a store") >> tull.auth -> auth
+  auth with(base: "/api/auth") >> tull.handler -> handler
+  post_json("/api/auth/sign-up", [("email", "ada@example.com"), ("password", "correct horse")]) >> handler
+    >> then r { r.status } >> assert_eq(201)
+  post_json("/auth/sign-up", [("email", "bob@example.com"), ("password", "correct horse")]) >> handler
+    >> then r { r.status } >> assert_eq(404)
+}

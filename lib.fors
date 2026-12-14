@@ -1,0 +1,487 @@
+# Authentication for Fors programs: accounts with email and password,
+# sessions kept in a cookie (or sent as a bearer token), signing out here or
+# everywhere, and an HTTP handler answering sign-up, sign-in, sign-out and
+# the current session as JSON.
+#
+# Users, accounts and sessions are kept by a store, whichever database it
+# uses, through the traits UserStore, AccountStore and SessionStore;
+# `sqlite_store` keeps them in SQLite (`sqlite.memory()` for tests).
+#
+# ```fors
+# sqlite.open("app.db")? >> tull.sqlite_store? >> tull.auth -> auth
+# router >> http.route("/auth/*rest", tull.handler(auth))
+# request >> tull.signed_in(auth) -> who    # Ok(SignedIn) or Ok(none)
+# ```
+
+use std.binary
+use std.crypto
+use std.http
+use std.http.{Request, Response}
+use std.json
+use std.results
+use std.sqlite
+use std.strings
+use std.time.durations
+use std.time.timestamps
+use std.time.timestamps.Timestamp
+
+# Someone who can sign in: an id of its own, an email (in lower case),
+# maybe a name, when the email was shown to be theirs (none: not yet), and
+# when it was made and last changed. A program keeps what else it knows
+# about a user in tables of its own, by the user's id.
+pub struct User: json.Jsonable {
+  id: string
+  email: string
+  name: string? = none
+  email_verified_at: Timestamp? = none
+  created_at: Timestamp
+  updated_at: Timestamp
+}
+
+# A way a user signs in: the provider (`password`, or later one such as
+# `github`) and who the user is there; for a password, its hash.
+pub struct Account {
+  user_id: string
+  provider: string
+  provider_account_id: string
+  password_hash: string? = none
+  created_at: Timestamp
+}
+
+# A signed-in session: the SHA-256 hash of its token (the token itself is
+# only ever in the client's hands), whose it is, and until when it lasts.
+pub struct Session {
+  token_hash: bytes
+  user_id: string
+  created_at: Timestamp
+  expires_at: Timestamp
+}
+
+# Why a store couldn't do something: what it was asked to add is there
+# already (an email, an account), or anything else, said in words.
+pub enum StoreError { Taken, Failed(message: string) }
+
+# Keeps users. `create_user` is Taken when the email has a user already.
+pub trait UserStore {
+  fn create_user(store: Self, user: User): Result[none, StoreError]
+  fn user_by_id(store: Self, id: string): Result[User?, StoreError]
+  fn user_by_email(store: Self, email: string): Result[User?, StoreError]
+}
+
+# Keeps the ways users sign in. `create_account` is Taken when the
+# provider's account is someone's already.
+pub trait AccountStore {
+  fn create_account(store: Self, account: Account): Result[none, StoreError]
+  fn account_of(store: Self, user_id: string, provider: string): Result[Account?, StoreError]
+}
+
+# Keeps sessions, by their token's hash.
+pub trait SessionStore {
+  fn create_session(store: Self, session: Session): Result[none, StoreError]
+  fn session_by_hash(store: Self, token_hash: bytes): Result[Session?, StoreError]
+  fn extend_session(store: Self, token_hash: bytes, expires_at: Timestamp): Result[none, StoreError]
+  fn delete_session(store: Self, token_hash: bytes): Result[none, StoreError]
+  fn delete_sessions_of(store: Self, user_id: string): Result[none, StoreError]
+}
+
+# How authentication is set up: the store, the cookie the session token
+# goes in (`secure_cookie` sends it over HTTPS only), how many days a
+# session lasts (renewed once half of it has passed while it is used), the
+# shortest password, and the path `handler` answers under.
+pub struct Auth[S] {
+  store: S
+  cookie: string = "tull_session"
+  secure_cookie: bool = true
+  session_days: int = 30
+  min_password: int = 8
+  base: string = "/auth"
+}
+
+# Authentication over the store, with the defaults; `with` changes them:
+# `store >> tull.auth with(secure_cookie: false)` for plain HTTP in
+# development.
+pub fn auth[S](store: S): Auth[S] { Auth(store: store) }
+
+# Why signing up or in didn't work.
+pub enum AuthError {
+  # The email has an account already.
+  EmailTaken
+  # The email isn't one.
+  InvalidEmail
+  # The password is too short or too long; the reason says which.
+  WeakPassword(reason: string)
+  # No user has this email and password (which of the two is wrong isn't
+  # said, so nobody learns which emails have accounts).
+  WrongCredentials
+  # The store failed.
+  Store(error: StoreError)
+}
+
+# Gives the error in words, for a message or a log.
+pub fn describe(error: AuthError): string {
+  error >> match {
+    EmailTaken { "this email has an account already" }
+    InvalidEmail { "this isn't an email address" }
+    WeakPassword(reason) { reason }
+    WrongCredentials { "the email or the password is wrong" }
+    Store(error: Taken) { "the store already holds this" }
+    Store(error: Failed(message)) { "the store failed: {message}" }
+  }
+}
+
+# A user signed in: the user, the session's token (for the client to keep:
+# `with_session` puts it in the cookie) and the session.
+pub struct SignedIn { user: User, token: string, session: Session }
+
+# Gives whether the user's email has been shown to be theirs.
+pub fn is_verified(user: User): bool { user.email_verified_at != none }
+
+# Makes a user with the email and password (and a name, if given), and
+# signs them in. The email is kept in lower case.
+pub fn sign_up[S: UserStore + AccountStore + SessionStore](auth: Auth[S], email: string, password: string,
+  name: string?): Result[SignedIn, AuthError] {
+  email >> normal_email ?? return Err(InvalidEmail) -> address
+  if auth >> password_problem(password) -> reason { return Err(WeakPassword(reason: reason)) }
+  timestamps.now() -> now
+  User(id: new_id(), email: address, name: name, created_at: now, updated_at: now) -> user
+  auth.store >> create_user(user) >> match {
+    Ok(_) {}
+    Err(Taken) { return Err(EmailTaken) }
+    Err(other) { return Err(Store(error: other)) }
+  }
+  Account(user_id: user.id, provider: "password", provider_account_id: user.id,
+    password_hash: password >> crypto.hash_password, created_at: now) -> account
+  auth.store >> create_account(account) >> results.map_error(Store)?
+  auth >> start_session(user)
+}
+
+# Signs in the user with the email and password, starting a session.
+pub fn sign_in[S: UserStore + AccountStore + SessionStore](auth: Auth[S], email: string,
+  password: string): Result[SignedIn, AuthError] {
+  if email >> normal_email -> address {
+    auth.store >> user_by_email(address) >> results.map_error(Store)? -> found
+    if found -> user {
+      auth.store >> account_of(user.id, "password") >> results.map_error(Store)? -> account
+      if account ?>> then a { a.password_hash } -> stored {
+        if password >> crypto.verify_password(stored) { return auth >> start_session(user) }
+        return Err(WrongCredentials)
+      }
+    }
+  }
+  # as long as a wrong password takes, so the time taken doesn't tell
+  # whether the email has an account
+  password >> crypto.verify_password(unknown_user) -> _
+  Err(WrongCredentials)
+}
+
+# Starts a session for the user: a new random token (32 bytes, base64url),
+# of which the store keeps only the hash.
+fn start_session[S: SessionStore](auth: Auth[S], user: User): Result[SignedIn, AuthError] {
+  32 >> crypto.random_bytes >> binary.to_base64url -> token
+  timestamps.now() -> now
+  Session(token_hash: token >> hash_token, user_id: user.id, created_at: now,
+    expires_at: now >> timestamps.add(durations.days(auth.session_days))) -> session
+  auth.store >> create_session(session) >> results.map_error(Store)?
+  Ok(SignedIn(user: user, token: token, session: session))
+}
+
+# The session the token names, with its user, or none when there is no
+# such session or it has ended. A session half way through its days is
+# renewed for all of them.
+pub fn session[S: UserStore + SessionStore](auth: Auth[S], token: string): Result[SignedIn?, AuthError] {
+  token >> hash_token -> hash
+  auth.store >> session_by_hash(hash) >> results.map_error(Store)? -> found
+  found ?? return Ok(none) -> session
+  timestamps.now() -> now
+  if session.expires_at <= now {
+    auth.store >> delete_session(hash) >> results.map_error(Store)?
+    return Ok(none)
+  }
+  auth.store >> user_by_id(session.user_id) >> results.map_error(Store)? -> user
+  user ?? return Ok(none) -> owner
+  durations.days(auth.session_days) -> life
+  if timestamps.between(now, session.expires_at).nanoseconds < life.nanoseconds / 2 {
+    now >> timestamps.add(life) -> later
+    auth.store >> extend_session(hash, later) >> results.map_error(Store)?
+    Ok(SignedIn(user: owner, token: token, session: session with(expires_at: later)))
+  } else {
+    Ok(SignedIn(user: owner, token: token, session: session))
+  }
+}
+
+# The session a request carries, in the cookie or as `Authorization: Bearer
+# …`, with its user, or none when it carries none that lasts.
+pub fn signed_in[S: UserStore + SessionStore](request: Request, auth: Auth[S]): Result[SignedIn?, AuthError] {
+  if request >> token_of(auth) -> token { auth >> session(token) } else { Ok(none) }
+}
+
+# The session token a request carries, in the cookie or as a bearer token.
+pub fn token_of[S](request: Request, auth: Auth[S]): string? {
+  request >> http.cookies >> get(auth.cookie) -> cookie
+  if cookie -> found { if found != "" { return found } }
+  request >> http.header("authorization") ?? return none -> header
+  if header >> strings.starts_with("Bearer ") { header >> slice(7..) >> strings.trim } else { none }
+}
+
+# Ends the session the token names.
+pub fn sign_out[S: SessionStore](auth: Auth[S], token: string): Result[none, AuthError] {
+  auth.store >> delete_session(token >> hash_token) >> results.map_error(Store)
+}
+
+# Ends every session of the user, on every device.
+pub fn sign_out_everywhere[S: SessionStore](auth: Auth[S], user_id: string): Result[none, AuthError] {
+  auth.store >> delete_sessions_of(user_id) >> results.map_error(Store)
+}
+
+# The response, setting the session's cookie. The cookie lasts as long as
+# browsers let one (400 days); when the session ends is the store's to say.
+pub fn with_session[S](response: Response, auth: Auth[S], signed: SignedIn): Response {
+  response >> http.with_cookie(http.Cookie(name: auth.cookie, value: signed.token, max_age: 34560000,
+    secure: auth.secure_cookie))
+}
+
+# The response, removing the session's cookie.
+pub fn without_session[S](response: Response, auth: Auth[S]): Response {
+  response >> http.without_cookie(auth.cookie, "/")
+}
+
+# What sign-up takes, as JSON.
+struct SignUpBody: json.Jsonable { email: string, password: string, name: string? = none }
+
+# What sign-in takes, as JSON.
+struct SignInBody: json.Jsonable { email: string, password: string }
+
+# A session as the handler answers with it: its user, when it ends, and
+# (after signing up or in) its token, for a client that sends it as a
+# bearer token rather than a cookie.
+struct SessionAnswer: json.Jsonable { user: User, expires_at: Timestamp, token: string? = none }
+
+# An error as the handler answers with it, as RFC 9457 writes one.
+struct Problem: json.Jsonable { title: string, status: int, detail: string }
+
+# Answers authentication's requests under the auth's base (`/auth`), as
+# JSON, setting and removing the session's cookie:
+#
+# - `POST /auth/sign-up` with `{"email", "password", "name"?}`: 201 and the
+#   session (409 when the email is taken, 422 when it or the password won't
+#   do);
+# - `POST /auth/sign-in` with `{"email", "password"}`: 200 and the session
+#   (401 when they're wrong);
+# - `POST /auth/sign-out`: 204, ending the session;
+# - `GET /auth/session`: 200 and the session, or 401.
+#
+# Anything else under the base is a 404. Route the base's requests to it:
+# `router >> http.route("/auth/*rest", tull.handler(auth))`.
+pub fn handler[S: UserStore + AccountStore + SessionStore](auth: Auth[S]): http.Handler {
+  auth.base >> strings.split("/") >> for part { if part != "" { part } } -> base
+  fn(request) {
+    if request.segments >> slice(0..(base >> length)) != base { return http.not_found() }
+    request.segments >> slice((base >> length)..) -> rest
+    (request.method, rest) >> match {
+      (http.Post, ["sign-up"]) {
+        request >> http.body_json ?? return bad_body() -> body: SignUpBody
+        auth >> sign_up(body.email, body.password, body.name) >> answer_signed(auth, 201)
+      }
+      (http.Post, ["sign-in"]) {
+        request >> http.body_json ?? return bad_body() -> body: SignInBody
+        auth >> sign_in(body.email, body.password) >> answer_signed(auth, 200)
+      }
+      (http.Post, ["sign-out"]) {
+        if request >> token_of(auth) -> token {
+          auth >> sign_out(token) >> match {
+            Ok(_) {}
+            Err(error) { return error >> error_answer }
+          }
+        }
+        http.Response(status: 204) >> without_session(auth)
+      }
+      (http.Get, ["session"]) {
+        request >> signed_in(auth) >> match {
+          Ok(found) {
+            if found -> signed {
+              SessionAnswer(user: signed.user, expires_at: signed.session.expires_at) >> http.json
+            } else {
+              Problem(title: "Unauthorized", status: 401, detail: "not signed in") >> problem
+            }
+          }
+          Err(error) { error >> error_answer }
+        }
+      }
+      _ { http.not_found() }
+    }
+  }
+}
+
+# A sign-up's or sign-in's answer: the session, with its cookie, or the
+# error.
+fn answer_signed[S](result: Result[SignedIn, AuthError], auth: Auth[S], status: int): Response {
+  result >> match {
+    Ok(signed) {
+      SessionAnswer(user: signed.user, expires_at: signed.session.expires_at, token: signed.token) >> http.json
+        >> http.with_status(status) >> with_session(auth, signed)
+    }
+    Err(error) { error >> error_answer }
+  }
+}
+
+# An error's answer, as a problem with its status.
+fn error_answer(error: AuthError): Response {
+  error >> match {
+    EmailTaken { 409 }
+    InvalidEmail { 422 }
+    WeakPassword { 422 }
+    WrongCredentials { 401 }
+    Store { 500 }
+  } -> status
+  Problem(title: if status == 500 { "Internal Server Error" } else { "Request failed" }, status: status,
+    detail: if status == 500 { "something went wrong" } else { error >> describe }) >> problem
+}
+
+fn bad_body(): Response {
+  Problem(title: "Bad Request", status: 400, detail: "the body isn't the JSON this takes") >> problem
+}
+
+fn problem(body: Problem): Response {
+  body >> http.json >> http.with_status(body.status) >> http.with_header("content-type", "application/problem+json")
+}
+
+# A new id: 16 random bytes, as base64url.
+fn new_id(): string { 16 >> crypto.random_bytes >> binary.to_base64url }
+
+# A token's hash, which is what the store keeps.
+fn hash_token(token: string): bytes { token >> bytes >> crypto.sha256 }
+
+# The email trimmed and in lower case, or none when it isn't one: a name, one
+# @, and a domain with a dot in it, without spaces.
+fn normal_email(email: string): string? {
+  email >> strings.trim >> strings.lower -> address
+  address >> strings.split("@") -> parts
+  if parts >> length != 2 || address >> length > 254 || address >> strings.contains(" ") { return none }
+  parts >> get(0) ?? "" -> name
+  parts >> get(1) ?? "" -> domain
+  if name == "" || !(domain >> strings.contains(".")) || domain >> strings.starts_with(".") ||
+    domain >> strings.ends_with(".") { return none }
+  address
+}
+
+# Why a password won't do, or none.
+fn password_problem[S](auth: Auth[S], password: string): string? {
+  if password >> length < auth.min_password { return "a password has {auth.min_password} characters at least" }
+  if password >> length > 256 { return "a password has 256 characters at most" }
+  none
+}
+
+# A hash no password matches in practice, checked against when the email
+# has no account, so that takes as long as a wrong password.
+"$argon2id$v=19$m=19456,t=2,p=1$Vv5cUlKoW1xfuBYUYDGV6g$cK5mdwWFo5Fu+aB9syZpfGSP26g78Dd80VDZC8m5BFg" -> unknown_user
+
+# Users, accounts and sessions kept in SQLite, in the tables `tull_users`,
+# `tull_accounts` and `tull_sessions`.
+pub struct SqliteStore { db: sqlite.Db }
+
+# A store over the database, making its tables when they aren't there:
+# `sqlite.open("app.db")? >> tull.sqlite_store?`, or `sqlite.memory()` for
+# tests.
+pub fn sqlite_store(db: sqlite.Db): Result[SqliteStore, sqlite.SqlError] {
+  db >> sqlite.script("""
+    pragma foreign_keys = on;
+    create table if not exists tull_users (
+      id text primary key,
+      email text not null unique,
+      name text,
+      email_verified_at text,
+      created_at text not null,
+      updated_at text not null
+    );
+    create table if not exists tull_accounts (
+      user_id text not null references tull_users(id) on delete cascade,
+      provider text not null,
+      provider_account_id text not null,
+      password_hash text,
+      created_at text not null,
+      primary key (provider, provider_account_id)
+    );
+    create index if not exists tull_accounts_user on tull_accounts(user_id, provider);
+    create table if not exists tull_sessions (
+      token_hash blob primary key,
+      user_id text not null references tull_users(id) on delete cascade,
+      created_at text not null,
+      expires_at text not null
+    );
+    create index if not exists tull_sessions_user on tull_sessions(user_id);
+    """)?
+  Ok(SqliteStore(db: db))
+}
+
+# A SQLite error as a store's.
+fn stored[T](result: Result[T, sqlite.SqlError]): Result[T, StoreError] {
+  result >> results.map_error(fn(error) {
+    if error.kind == sqlite.Constraint { Taken } else { Failed(message: error.message) }
+  })
+}
+
+impl UserStore for SqliteStore {
+  fn create_user(store: SqliteStore, user: User): Result[none, StoreError] {
+    store.db >> sqlite.execute(
+      "insert into tull_users (id, email, name, email_verified_at, created_at, updated_at) values (?, ?, ?, ?, ?, ?)",
+      (user.id, user.email, user.name, user.email_verified_at, user.created_at, user.updated_at)) >> stored?
+    Ok(none)
+  }
+
+  fn user_by_id(store: SqliteStore, id: string): Result[User?, StoreError] {
+    store.db >> sqlite.query_one("select * from tull_users where id = ?", id) -> found: Result[User?, sqlite.SqlError]
+    found >> stored
+  }
+
+  fn user_by_email(store: SqliteStore, email: string): Result[User?, StoreError] {
+    store.db >> sqlite.query_one("select * from tull_users where email = ?", email) -> found: Result[User?, sqlite.SqlError]
+    found >> stored
+  }
+}
+
+impl AccountStore for SqliteStore {
+  fn create_account(store: SqliteStore, account: Account): Result[none, StoreError] {
+    store.db >> sqlite.execute(
+      "insert into tull_accounts (user_id, provider, provider_account_id, password_hash, created_at) values (?, ?, ?, ?, ?)",
+      (account.user_id, account.provider, account.provider_account_id, account.password_hash, account.created_at))
+      >> stored?
+    Ok(none)
+  }
+
+  fn account_of(store: SqliteStore, user_id: string, provider: string): Result[Account?, StoreError] {
+    store.db >> sqlite.query_one("select * from tull_accounts where user_id = ? and provider = ?", (user_id, provider))
+      -> found: Result[Account?, sqlite.SqlError]
+    found >> stored
+  }
+}
+
+impl SessionStore for SqliteStore {
+  fn create_session(store: SqliteStore, session: Session): Result[none, StoreError] {
+    store.db >> sqlite.execute(
+      "insert into tull_sessions (token_hash, user_id, created_at, expires_at) values (?, ?, ?, ?)",
+      (session.token_hash, session.user_id, session.created_at, session.expires_at)) >> stored?
+    Ok(none)
+  }
+
+  fn session_by_hash(store: SqliteStore, token_hash: bytes): Result[Session?, StoreError] {
+    store.db >> sqlite.query_one("select * from tull_sessions where token_hash = ?", token_hash)
+      -> found: Result[Session?, sqlite.SqlError]
+    found >> stored
+  }
+
+  fn extend_session(store: SqliteStore, token_hash: bytes, expires_at: Timestamp): Result[none, StoreError] {
+    store.db >> sqlite.execute("update tull_sessions set expires_at = ? where token_hash = ?", (expires_at, token_hash))
+      >> stored?
+    Ok(none)
+  }
+
+  fn delete_session(store: SqliteStore, token_hash: bytes): Result[none, StoreError] {
+    store.db >> sqlite.execute("delete from tull_sessions where token_hash = ?", token_hash) >> stored?
+    Ok(none)
+  }
+
+  fn delete_sessions_of(store: SqliteStore, user_id: string): Result[none, StoreError] {
+    store.db >> sqlite.execute("delete from tull_sessions where user_id = ?", user_id) >> stored?
+    Ok(none)
+  }
+}

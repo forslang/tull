@@ -1,0 +1,97 @@
+# Signing up and in, sessions, and signing out, over an SQLite store in memory.
+
+use pkg.tull
+use std.crypto
+use std.sqlite
+use std.time.durations
+use std.time.timestamps
+
+fn fresh(): tull.Auth[tull.SqliteStore] {
+  sqlite.memory() >> expect("a database") >> tull.sqlite_store >> expect("a store") >> tull.auth
+}
+
+fn error_of(result: Result[tull.SignedIn, tull.AuthError]): string {
+  result >> match {
+    Ok(_) { "signed in" }
+    Err(error) { error >> tull.describe }
+  }
+}
+
+test "signing up makes a user and signs them in" {
+  fresh() -> auth
+  auth >> tull.sign_up("  Ada@Example.COM ", "correct horse", "Ada") >> expect("signed up") -> signed
+  signed.user.email >> assert_eq("ada@example.com")
+  signed.user.name >> assert_eq("Ada")
+  (signed.user >> tull.is_verified) >> assert_eq(false)
+  auth >> tull.session(signed.token) >> expect("no error") >> expect("a session") -> found
+  found.user >> assert_eq(signed.user)
+}
+
+test "an email signs up once, whatever its case" {
+  fresh() -> auth
+  auth >> tull.sign_up("ada@example.com", "correct horse", none) >> expect("signed up") -> _
+  auth >> tull.sign_up("ADA@example.com", "another horse", none) >> error_of >> assert_eq("this email has an account already")
+}
+
+test "an email or password that won't do is refused" {
+  fresh() -> auth
+  auth >> tull.sign_up("ada", "correct horse", none) >> error_of >> assert_eq("this isn't an email address")
+  auth >> tull.sign_up("ada@example", "correct horse", none) >> error_of >> assert_eq("this isn't an email address")
+  auth >> tull.sign_up("a da@example.com", "correct horse", none) >> error_of >> assert_eq("this isn't an email address")
+  auth >> tull.sign_up("ada@example.com", "short", none) >> error_of >> assert_eq("a password has 8 characters at least")
+}
+
+test "signing in takes the right password only, and says no more" {
+  fresh() -> auth
+  auth >> tull.sign_up("ada@example.com", "correct horse", none) >> expect("signed up") -> first
+  auth >> tull.sign_in("ADA@example.com", "correct horse") >> expect("signed in") -> again
+  again.user.id >> assert_eq(first.user.id)
+  (again.token != first.token) >> assert
+  auth >> tull.sign_in("ada@example.com", "wrong horse") >> error_of >> assert_eq("the email or the password is wrong")
+  auth >> tull.sign_in("bob@example.com", "correct horse") >> error_of >> assert_eq("the email or the password is wrong")
+  auth >> tull.sign_in("not an email", "correct horse") >> error_of >> assert_eq("the email or the password is wrong")
+}
+
+test "signing out ends the session; everywhere ends them all" {
+  fresh() -> auth
+  auth >> tull.sign_up("ada@example.com", "correct horse", none) >> expect("signed up") -> one
+  auth >> tull.sign_in("ada@example.com", "correct horse") >> expect("signed in") -> two
+  auth >> tull.sign_in("ada@example.com", "correct horse") >> expect("signed in") -> three
+  auth >> tull.sign_out(one.token) >> expect("signed out")
+  auth >> tull.session(one.token) >> expect("no error") >> assert_eq(none)
+  (auth >> tull.session(two.token) >> expect("no error") != none) >> assert
+  auth >> tull.sign_out_everywhere(one.user.id) >> expect("signed out")
+  auth >> tull.session(two.token) >> expect("no error") >> assert_eq(none)
+  auth >> tull.session(three.token) >> expect("no error") >> assert_eq(none)
+}
+
+test "a token nobody was given names no session" {
+  fresh() -> auth
+  auth >> tull.session("made up") >> expect("no error") >> assert_eq(none)
+}
+
+test "an ended session is none, and is removed" {
+  fresh() -> auth
+  auth with(session_days: 0) >> tull.sign_up("ada@example.com", "correct horse", none) >> expect("signed up") -> signed
+  auth >> tull.session(signed.token) >> expect("no error") >> assert_eq(none)
+  auth.store >> tull.session_by_hash(signed.token >> bytes >> crypto.sha256) >> expect("no error") >> assert_eq(none)
+}
+
+test "a session half way through its days is renewed" {
+  fresh() -> auth
+  auth >> tull.sign_up("ada@example.com", "correct horse", none) >> expect("signed up") -> signed
+  signed.token >> bytes >> crypto.sha256 -> hash
+  timestamps.now() >> timestamps.add(durations.days(2)) -> soon
+  auth.store >> tull.extend_session(hash, soon) >> expect("stored")
+  auth >> tull.session(signed.token) >> expect("no error") >> expect("a session") -> renewed
+  (timestamps.between(timestamps.now(), renewed.session.expires_at) > durations.days(29)) >> assert
+  auth.store >> tull.session_by_hash(hash) >> expect("no error") >> expect("kept") -> kept
+  kept.expires_at >> assert_eq(renewed.session.expires_at)
+}
+
+test "the store keeps only the token's hash" {
+  fresh() -> auth
+  auth >> tull.sign_up("ada@example.com", "correct horse", none) >> expect("signed up") -> signed
+  auth.store >> tull.session_by_hash(signed.token >> bytes) >> expect("no error") >> assert_eq(none)
+  (auth.store >> tull.session_by_hash(signed.token >> bytes >> crypto.sha256) >> expect("no error") != none) >> assert
+}
