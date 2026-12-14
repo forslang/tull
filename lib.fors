@@ -230,15 +230,15 @@ pub fn sign_in_as[S: UserStore + AccountStore + SessionStore](auth: Auth[S], pro
 }
 
 # Begins signing in through the provider: a redirect to it, setting a
-# cookie (for ten minutes, under the auth's base) that keeps what must
-# come back. `return_to` is the path to send the user to once signed in;
+# cookie (for ten minutes, sent only to the provider's redirect URI's
+# path) that keeps what must come back. `return_to` is the path to send the user to once signed in;
 # one that isn't a path on this site is "/".
 pub fn begin_provider_sign_in[S](auth: Auth[S], provider: string, return_to: string?): Result[Response, AuthError] {
   auth.providers >> std.lists.find(fn(p) { p.id == provider }) ?? return Err(UnknownProvider) -> found
   found >> authorization -> begun
   [provider >> bytes >> binary.to_base64url, begun.state, begun.verifier, begun.nonce,
     return_to >> safe_path >> bytes >> binary.to_base64url] >> strings.join(".") -> kept
-  http.redirect(begun.url) >> http.with_cookie(http.Cookie(name: auth >> flow_cookie, value: kept, path: auth.base,
+  http.redirect(begun.url) >> http.with_cookie(http.Cookie(name: auth >> flow_cookie, value: kept, path: found >> flow_path,
     max_age: 600, secure: auth.secure_cookie)) -> response
   Ok(response)
 }
@@ -271,6 +271,17 @@ pub fn finish_provider_sign_in[S: UserStore + AccountStore + SessionStore](auth:
 
 # The cookie keeping a sign-in through a provider while the user is there.
 fn flow_cookie[S](auth: Auth[S]): string { "{auth.cookie}_flow" }
+
+# The path that cookie is sent to: the provider's redirect URI's, where the
+# browser comes back, as it sees the site (behind `sluss.base_path` or a
+# proxy taking a prefix off, the handler sees less).
+fn flow_path(provider: Provider): string {
+  provider.redirect_uri -> url
+  if url >> strings.contains("://") { url >> strings.split_once("://") ?? ("", url) >> then t { t.1 } } else { url } -> rest
+  if rest >> strings.starts_with("/") { rest } else { rest >> strings.split_once("/") ?>> then t { "/" ++ t.1 } ?? "/" }
+    -> path
+  path >> strings.split("?") >> std.lists.first ?? "/" >> strings.split("#") >> std.lists.first ?? "/"
+}
 
 # The path, if it is one on this site, else "/": not another site's URL,
 # nor `//host` or `/\host`, which browsers read as one.
@@ -380,7 +391,8 @@ struct Problem: json.Jsonable { title: string, status: int, detail: string }
 # - `POST /auth/sign-out`: 204, ending the session;
 # - `GET /auth/session`: 200 and the session, or 401;
 # - `GET /auth/sign-in/{provider}?return_to=/path`: a redirect to the
-#   provider (404 for one the auth doesn't have);
+#   provider (404 for one the auth doesn't have), with a cookie for the
+#   provider's redirect URI's path keeping the sign-in;
 # - `GET /auth/callback/{provider}`, where the provider sends the user
 #   back: signed in, and a redirect to the path they came from; when it
 #   fails, a redirect to the auth's `error_page` with `?error=` and
@@ -444,7 +456,9 @@ pub fn handler[S: UserStore + AccountStore + SessionStore](auth: Auth[S]): http.
             if auth.error_page >> strings.contains("?") { "&" } else { "?" } -> joiner
             http.redirect("{auth.error_page}{joiner}error={code}")
           }
-        } >> http.without_cookie(auth >> flow_cookie, auth.base)
+        } -> answer
+        auth.providers >> std.lists.find(fn(p) { p.id == provider }) ?>> flow_path ?? auth.base -> path
+        answer >> http.without_cookie(auth >> flow_cookie, path)
       }
       _ { http.not_found() }
     }

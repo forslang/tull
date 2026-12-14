@@ -143,7 +143,8 @@ test "coming back signs in a new user, their email checked, and returns them" {
     back.status >> assert_eq(303)
     back.headers >> get("location") >> assert_eq("/dashboard")
     handler >> signed_in_email(back) >> assert_eq("ada@example.com")
-    (back.headers >> get_or("set-cookie", "") >> strings.contains("tull_session_flow=; Path=/auth; Max-Age=0")) >> assert
+    (back.headers >> get_or("set-cookie", "") >> strings.contains("tull_session_flow=; Path=/auth/callback/fake; Max-Age=0"))
+      >> assert
   })
 }
 
@@ -231,5 +232,19 @@ test "only a path on this site is returned to" {
       handler >> callback("fake", begun >> code_for("sub-1", "ada@example.com", true), begun.query >> get_or("state", ""),
         begun.flow) >> then r { r.headers >> get_or("location", "") }
     } >> assert_eq(["/", "/", "/", "/fine?x=1"])
+  })
+}
+
+test "the sign-in's cookie goes to the callback as the browser sees it, behind a base path" {
+  with_provider(fn(base) {
+    auth_for(base) -> auth
+    auth.providers >> std.lists.map(fn(p) { p with(redirect_uri: "https://app.example.com/api/auth/callback/{p.id}?x=1") })
+      -> moved
+    auth with(providers: moved) >> tull.handler -> handler
+    http.request(http.Get, "/auth/sign-in/fake") >> handler -> begun
+    (begun.headers >> get_or("set-cookie", "") >> strings.contains("; Path=/api/auth/callback/fake;")) >> assert
+    http.request(http.Get, "/auth/callback/fake?error=access_denied") >> handler -> back
+    (back.headers >> get_or("set-cookie", "") >> strings.contains("tull_session_flow=; Path=/api/auth/callback/fake; Max-Age=0"))
+      >> assert
   })
 }

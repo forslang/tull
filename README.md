@@ -142,7 +142,8 @@ warning.
 What it checks:
 
 - the state the provider sends back is this sign-in's, kept in a cookie for
-  ten minutes (HttpOnly, SameSite=Lax, under the auth's base);
+  ten minutes (HttpOnly, SameSite=Lax, sent only to the redirect URI's path,
+  so it works behind `sluss.base_path` or a proxy taking a prefix off);
 - the code is exchanged with a PKCE verifier (S256) and the client's secret
   (HTTP Basic; a provider without `client_secret` is a public client);
 - the ID token is signed by the provider's keys (fetched again once if it
