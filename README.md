@@ -59,7 +59,8 @@ A session answers as `{"user": {…}, "expires_at": "…", "token": "…"}`, the
 only after signing up or in, for a client that sends it as a bearer token.
 Errors are `application/problem+json`.
 
-With sluss, mount it and let handlers take the signed-in user:
+With sluss, mount it, and give the services a function making the signed-in
+user from a request, so handlers can take one:
 
 ```fors
 use pkg.sluss
@@ -67,19 +68,26 @@ use pkg.tull
 
 struct Me: json.Jsonable { id: string, email: string }
 
-impl sluss.FromRequest for Me {
-  fn from_request(request: http.Request): Result[Me, http.Response] {
-    request >> tull.signed_in(auth) >> match {
-      Ok(found) { found ?? return Err(sluss.problem(401, "sign in")) }
-      Err(_) { return Err(sluss.problem(500, none)) }
-    } -> signed
-    Ok(Me(id: signed.user.id, email: signed.user.email))
-  }
+struct Services {
+  me: fn(http.Request): Result[Me, http.Response]
+}
+
+fn services[S: tull.UserStore + tull.SessionStore](auth: tull.Auth[S]): Services {
+  Services(
+    me: fn(request) {
+      request >> tull.signed_in(auth) >> match {
+        Ok(found) { found ?? return Err(sluss.problem(401, "sign in")) }
+        Err(_) { return Err(sluss.problem(500, none)) }
+      } -> signed
+      Ok(Me(id: signed.user.id, email: signed.user.email))
+    },
+  )
 }
 
 fn me(user: Me): Me { user }
 
-sluss.app(services)
+sqlite.open("app.db")? >> tull.sqlite_store? >> tull.auth -> auth
+sluss.app(services(auth))
   >> sluss.mount("/auth/*rest", tull.handler(auth))
   >> sluss.get("/me", me)
   >> sluss.serve(8080)
@@ -115,6 +123,9 @@ struct Caller: json.Jsonable { sub: string, scope: string? = none }
 
 request >> tull.bearer ?? "" >> tull.verify_token(keys, issuer) -> caller: Result[Caller, tull.TokenError]
 ```
+
+In a sluss app, the same check is a services function making a `Caller` (as
+above), closing over the issuer and its keys.
 
 `tull.discover` reads the provider's discovery document
 (`{url}/.well-known/openid-configuration`) and fetches the keys its `jwks_uri`
