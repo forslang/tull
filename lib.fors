@@ -88,6 +88,21 @@ pub struct Verification {
 # `reset_password`.
 pub struct EmailLink { user: User, url: string, token: string }
 
+# At most `max` requests in `seconds`: a window begins with the first
+# request after the last one ended.
+pub struct Limit { max: int, seconds: int }
+
+# The limits on the handler's requests (none: no such limit): every POST
+# from a client; signing in, for a client and an email together, so
+# guessing one account's password is slow, while someone else guessing it
+# can't lock its owner out; and the emails sent to an address (links to
+# verify sent and resets asked for), so nobody's inbox can be flooded.
+pub struct Limits {
+  requests: Limit? = Limit(max: 30, seconds: 60)
+  sign_in: Limit? = Limit(max: 10, seconds: 600)
+  emails: Limit? = Limit(max: 3, seconds: 3600)
+}
+
 # Why a store couldn't do something: what it was asked to add is there
 # already (an email, an account), or anything else, said in words.
 pub enum StoreError { Taken, Failed(message: string) }
@@ -122,6 +137,14 @@ pub trait SessionStore {
 # Keeps the links sent by email, by their token's hash. `take_verification`
 # gives the one with the hash and purpose and removes it, so a link works
 # once.
+# Counts requests for rate limits, by a key (a hash, so no address or email
+# is kept). `count_request` counts one at `now` (Unix seconds) and gives how
+# many its window has had, this one included, and when it ends: a window
+# lasting `seconds` begins with the first request after the last one ended.
+pub trait RateLimitStore {
+  fn count_request(store: Self, key: string, now: int, seconds: int): Result[(int, int), StoreError]
+}
+
 pub trait VerificationStore {
   fn create_verification(store: Self, verification: Verification): Result[none, StoreError]
   fn take_verification(store: Self, token_hash: bytes, purpose: string): Result[Verification?, StoreError]
@@ -143,6 +166,11 @@ pub trait VerificationStore {
 # for choosing a new one (a path on `url`'s site, or a whole URL), with
 # `?token=`. A link to verify works for `verify_hours`, one to reset for
 # `reset_minutes`.
+#
+# The handler limits how often a client can ask (see Limits), answering 429
+# past a limit. `proxies` is how many proxies of the program's own are in
+# front of it (a load balancer, Traefik), for the client's address (see
+# `http.client_address`).
 pub struct Auth[S] {
   store: S
   cookie: string = "tull_session"
@@ -158,6 +186,8 @@ pub struct Auth[S] {
   reset_page: string = "/reset-password"
   verify_hours: int = 24
   reset_minutes: int = 60
+  limits: Limits = Limits()
+  proxies: int = 0
 }
 
 # Authentication over the store, with the defaults; `with` changes them:
@@ -184,6 +214,8 @@ pub enum AuthError {
   InvalidToken
   # An email couldn't be sent; the reason says why.
   CannotSend(reason: string)
+  # Too many requests came; the next can come in `seconds`.
+  TooManyRequests(seconds: int)
   # The store failed.
   Store(error: StoreError)
 }
@@ -199,6 +231,7 @@ pub fn describe(error: AuthError): string {
     ProviderFailed(reason) { "signing in through the provider failed: {reason}" }
     InvalidToken { "the link is wrong, used already, or too old" }
     CannotSend(reason) { "the email couldn't be sent: {reason}" }
+    TooManyRequests(seconds) { "too many requests; try again in {seconds} seconds" }
     Store(error: Taken) { "the store already holds this" }
     Store(error: Failed(message)) { "the store failed: {message}" }
   }
@@ -514,6 +547,23 @@ fn origin(url: string): string {
   "{scheme}://{host}"
 }
 
+# Counts a request under the key (any text naming what is limited: `"export:{user_id}"`)
+# against the limit: TooManyRequests, with when the next can come, when the
+# window has had more than its `max`. For limits of a program's own flows;
+# the handler's are the auth's `limits`.
+pub fn rate_limit[S: RateLimitStore](auth: Auth[S], key: string, limit: Limit): Result[none, AuthError] {
+  timestamps.now().nanoseconds / 1000000000 -> now
+  auth.store >> count_request(key >> bytes >> crypto.sha256 >> binary.to_base64url, now, limit.seconds)
+    >> results.map_error(Store)? -> (count, ends)
+  if count > limit.max { return Err(TooManyRequests(seconds: if ends - now < 1 { 1 } else { ends - now })) }
+  Ok(none)
+}
+
+# Counts a request against a limit the auth may have: none, no limit.
+fn limit_by[S: RateLimitStore](auth: Auth[S], key: string, limit: Limit?): Result[none, AuthError] {
+  if limit -> l { auth >> rate_limit(key, l) } else { Ok(none) }
+}
+
 # The response, setting the session's cookie. The cookie lasts as long as
 # browsers let one (400 days); when the session ends is the store's to say.
 pub fn with_session[S](response: Response, auth: Auth[S], signed: SignedIn): Response {
@@ -585,14 +635,22 @@ struct Problem: json.Jsonable { title: string, status: int, detail: string }
 #   reset page: 204, the password set and every session of the user ended
 #   (400 when the link won't do, 422 when the password won't).
 #
-# The routes sending emails are 404s while the auth has no function to
-# send them. Anything else under the base is a 404. Route the base's
+# Past one of the auth's `limits`, a request is answered 429, with
+# `Retry-After`. The routes sending emails are 404s while the auth has no
+# function to send them. Anything else under the base is a 404. Route the base's
 # requests to it: `router >> http.route("/auth/*rest", tull.handler(auth))`.
-pub fn handler[S: UserStore + AccountStore + SessionStore + VerificationStore](auth: Auth[S]): http.Handler {
+pub fn handler[S: UserStore + AccountStore + SessionStore + VerificationStore + RateLimitStore](auth: Auth[S]):
+  http.Handler {
   auth.base >> strings.split("/") >> for part { if part != "" { part } } -> base
   fn(request) {
     if request.segments >> slice(0..(base >> length)) != base { return http.not_found() }
     request.segments >> slice((base >> length)..) -> rest
+    request >> http.client_address(auth.proxies) -> client
+    # every POST, by the client (a request whose address isn't known, made
+    # in a test, isn't counted)
+    if request.method == http.Post && client != "" {
+      if auth >> limit_by("requests:{client}", auth.limits.requests) >> err -> error { return error >> error_answer }
+    }
     (request.method, rest) >> match {
       (http.Post, ["sign-up"]) {
         request >> http.body_json ?? return bad_body() -> body: SignUpBody
@@ -607,6 +665,10 @@ pub fn handler[S: UserStore + AccountStore + SessionStore + VerificationStore](a
       }
       (http.Post, ["sign-in"]) {
         request >> http.body_json ?? return bad_body() -> body: SignInBody
+        body.email >> strings.trim >> strings.lower -> email
+        if client != "" {
+          if auth >> limit_by("sign_in:{client}:{email}", auth.limits.sign_in) >> err -> error { return error >> error_answer }
+        }
         auth >> sign_in(body.email, body.password) >> answer_signed(auth, 200)
       }
       (http.Post, ["sign-out"]) {
@@ -662,6 +724,7 @@ pub fn handler[S: UserStore + AccountStore + SessionStore + VerificationStore](a
           Err(error) { return error >> error_answer }
         } -> found
         found ?? return unauthorized() -> signed
+        if auth >> limit_by("emails:{signed.user.email}", auth.limits.emails) >> err -> error { return error >> error_answer }
         auth >> send_verification_email(signed.user, body.return_to) >> match {
           Ok(_) { http.Response(status: 204) }
           Err(error) { error >> error_answer }
@@ -687,6 +750,9 @@ pub fn handler[S: UserStore + AccountStore + SessionStore + VerificationStore](a
       (http.Post, ["request-password-reset"]) {
         if auth.send_reset == none { return http.not_found() }
         request >> http.body_json ?? return bad_body() -> body: ResetRequestBody
+        # counted whether the email has a user or not, so a 429 doesn't tell
+        body.email >> strings.trim >> strings.lower -> email
+        if auth >> limit_by("emails:{email}", auth.limits.emails) >> err -> error { return error >> error_answer }
         auth >> request_password_reset(body.email) >> match {
           Ok(_) { http.Response(status: 202) }
           Err(error) { error >> error_answer }
@@ -710,6 +776,14 @@ fn send_verification_logged[S: VerificationStore](auth: Auth[S], user: User, ret
   auth >> send_verification_email(user, return_to) >> match {
     Ok(_) {}
     Err(error) { log.error_with("sending a link to verify an email failed", [log.field("error", error >> describe)]) }
+  }
+}
+
+# The error of a result, or none.
+fn err(result: Result[none, AuthError]): AuthError? {
+  result >> match {
+    Ok(_) { none }
+    Err(error) { error }
   }
 }
 
@@ -743,11 +817,16 @@ fn error_answer(error: AuthError): Response {
     ProviderFailed { 401 }
     InvalidToken { 400 }
     CannotSend { 500 }
+    TooManyRequests { 429 }
     Store { 500 }
   } -> status
   if status == 500 { log.error_with("an authentication request failed", [log.field("error", error >> describe)]) }
   Problem(title: if status == 500 { "Internal Server Error" } else { "Request failed" }, status: status,
-    detail: if status == 500 { "something went wrong" } else { error >> describe }) >> problem
+    detail: if status == 500 { "something went wrong" } else { error >> describe }) >> problem -> answer
+  error >> match {
+    TooManyRequests(seconds) { answer >> http.with_header("retry-after", "{seconds}") }
+    _ { answer }
+  }
 }
 
 fn unauthorized(): Response { Problem(title: "Unauthorized", status: 401, detail: "not signed in") >> problem }
@@ -790,8 +869,9 @@ fn password_problem[S](auth: Auth[S], password: string): string? {
 # has no account, so that takes as long as a wrong password.
 "$argon2id$v=19$m=19456,t=2,p=1$Vv5cUlKoW1xfuBYUYDGV6g$cK5mdwWFo5Fu+aB9syZpfGSP26g78Dd80VDZC8m5BFg" -> unknown_user
 
-# Users, accounts, sessions and the links sent kept in SQLite, in the tables
-# `tull_users`, `tull_accounts`, `tull_sessions` and `tull_verifications`.
+# Users, accounts, sessions, the links sent and the requests counted for
+# rate limits kept in SQLite, in the tables `tull_users`, `tull_accounts`,
+# `tull_sessions`, `tull_verifications` and `tull_rate_limits`.
 pub struct SqliteStore { db: sqlite.Db }
 
 # A store over the database, making its tables when they aren't there:
@@ -833,6 +913,12 @@ pub fn sqlite_store(db: sqlite.Db): Result[SqliteStore, sqlite.SqlError] {
       expires_at text not null
     );
     create index if not exists tull_verifications_user on tull_verifications(user_id, purpose);
+    create table if not exists tull_rate_limits (
+      key text primary key,
+      ends integer not null,
+      count integer not null
+    );
+    create index if not exists tull_rate_limits_ends on tull_rate_limits(ends);
     """)?
   Ok(SqliteStore(db: db))
 }
@@ -948,5 +1034,22 @@ impl VerificationStore for SqliteStore {
     store.db >> sqlite.execute("delete from tull_verifications where user_id = ? and purpose = ?", (user_id, purpose))
       >> stored?
     Ok(none)
+  }
+}
+
+# A window's count, as the table keeps it.
+struct Counted { count: int, ends: int }
+
+impl RateLimitStore for SqliteStore {
+  fn count_request(store: SqliteStore, key: string, now: int, seconds: int): Result[(int, int), StoreError] {
+    # windows that have ended are of no use
+    store.db >> sqlite.execute("delete from tull_rate_limits where ends <= ?", now) >> stored?
+    store.db >> sqlite.query_one(
+      "insert into tull_rate_limits (key, ends, count) values (?, ?, 1) "
+        ++ "on conflict(key) do update set count = count + 1 returning count, ends",
+      (key, now + seconds)) -> found: Result[Counted?, sqlite.SqlError]
+    found >> stored? -> counted
+    counted ?? return Err(Failed(message: "counting a request gave nothing")) -> c
+    Ok((c.count, c.ends))
   }
 }

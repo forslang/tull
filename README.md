@@ -14,9 +14,12 @@ the border that checks who you are before letting you through.
 - Verifying an email and resetting a password through links sent by email.
   tull makes the links and checks them; your program sends the emails, the way
   it likes.
-- Users, accounts, sessions and the links sent kept by a store behind traits
-  (`UserStore`, `AccountStore`, `SessionStore`, `VerificationStore`), so any
-  database can hold them. SQLite comes with it.
+- Rate limits on the handler's requests: per client, per client and email
+  when signing in, and per address for emails sent.
+- Users, accounts, sessions, the links sent and the rate limits' counts kept
+  by a store behind traits (`UserStore`, `AccountStore`, `SessionStore`,
+  `VerificationStore`, `RateLimitStore`), so any database can hold them.
+  SQLite comes with it.
 
 - Checking access tokens an identity provider signs (any OpenID Connect
   provider, or issuer publishing a JWKS): ES256, EdDSA and RS256.
@@ -36,7 +39,7 @@ sqlite.open("app.db")? >> tull.sqlite_store? >> tull.auth -> auth
 ```
 
 `tull.sqlite_store` makes its tables (`tull_users`, `tull_accounts`,
-`tull_sessions`, `tull_verifications`) when they aren't there. In tests, `sqlite.memory()` gives a
+`tull_sessions`, `tull_verifications`, `tull_rate_limits`) when they aren't there. In tests, `sqlite.memory()` gives a
 fresh database each time.
 
 `tull.auth(store)` takes the defaults, and `with` changes them:
@@ -52,6 +55,8 @@ fresh database each time.
 | `send_verification`, `send_reset` | `none` | functions sending emails (see below) |
 | `reset_page` | `"/reset-password"` | your page for choosing a new password |
 | `verify_hours`, `reset_minutes` | `24`, `60` | how long the links work |
+| `limits` | `tull.Limits()` | the handler's rate limits (see below) |
+| `proxies` | `0` | how many proxies of your own are in front of the app, to find the client's address |
 
 ## The handler
 
@@ -172,6 +177,45 @@ Without the handler, `tull.send_verification_email(auth, user, return_to)`,
 `EmailLink` carries the token, the email can instead link to a page of your
 own that hands the token to these functions or to the JSON routes.
 
+## Rate limits
+
+The handler limits how often it can be asked, and answers 429 past a limit,
+with `Retry-After` saying in how many seconds to try again:
+
+| Limit | Default | Counted by |
+| --- | --- | --- |
+| `requests` | 30 a minute | the client: every POST (sign-up, sign-in, the email routes) |
+| `sign_in` | 10 in 10 minutes | the client and the email together |
+| `emails` | 3 an hour | the email address: links to verify sent, resets asked for |
+
+Signing in is counted per client and email together. Guessing one account's
+password from one address is slow, and someone else guessing can't lock the
+account's owner out. Resets are counted whether the email has an account or
+not, so a 429 doesn't tell either. Change a limit, or turn it off with
+`none`:
+
+```fors
+auth with(limits: tull.Limits(sign_in: tull.Limit(max: 5, seconds: 300), requests: none))
+```
+
+The client is the address the request came from. Behind proxies of your own
+(a load balancer, Traefik, a CDN), that is the nearest proxy's, so say how
+many there are: `auth with(proxies: 1)` behind Traefik. The client is then
+read from `X-Forwarded-For` (see Fors's `http.client_address`), and an
+address a client writes into that header itself isn't taken. Without
+`proxies`, every request behind a proxy has the proxy's address, and the
+per-client limits count all clients together.
+
+The counts are kept in the store, so they hold across restarts and across
+several instances of the app sharing a database. A window starts with the
+first request after the previous window ended. Only a hash of each key is
+kept, not the addresses or emails themselves. `tull.rate_limit(auth, key,
+limit)` limits a flow of your own the same way:
+
+```fors
+auth >> tull.rate_limit("export:{user.id}", tull.Limit(max: 5, seconds: 3600))?
+```
+
 ## Signing in through a provider
 
 Users can sign in through any OpenID Connect provider (Google, Microsoft,
@@ -285,7 +329,7 @@ was wrong; `tull.describe_token_error` puts it in words for a 401.
 
 ## Other databases
 
-A store is anything implementing the four traits:
+A store is anything implementing the five traits:
 
 ```fors
 impl tull.UserStore for MyStore {
@@ -300,7 +344,10 @@ impl tull.UserStore for MyStore {
 the user (`account_by_provider`), and changes one (`update_account`, for a new
 password). `VerificationStore` keeps the links sent by email:
 `take_verification` gives the one with the token's hash and purpose *and
-removes it*, so a link works once (in SQL, `delete … returning *`). `create_user` and `create_account` give `Err(tull.Taken)` when the email, or
+removes it*, so a link works once (in SQL, `delete … returning *`). `RateLimitStore`
+counts requests: `count_request(store, key, now, seconds)` counts one at
+`now` (Unix seconds) in the key's window, starting a new window if the last
+has ended, and gives the count so far and when the window ends. `create_user` and `create_account` give `Err(tull.Taken)` when the email, or
 the provider's account, is taken already.
 
 ## Using it
@@ -310,6 +357,8 @@ In your `fors.project`:
 ```fors
 dependencies: ["tull": Dependency(git: "https://github.com/forslang/tull", version: "0.5.0")],
 ```
+
+tull needs Fors 0.1.4 or later, for `http.client_address`.
 
 The tests are in `tests/`: `fors test tests` runs them.
 

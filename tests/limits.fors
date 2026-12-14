@@ -1,0 +1,101 @@
+# Rate limits on the handler's requests, and the store counting them.
+
+use pkg.tull
+use std.http
+use std.http.{Request, Response}
+use std.json
+use std.sqlite
+
+fn fresh(): tull.Auth[tull.SqliteStore] {
+  sqlite.memory() >> expect("a database") >> tull.sqlite_store >> expect("a store") >> tull.auth
+}
+
+fn noop(link: tull.EmailLink): Result[none, string] { Ok(none) }
+
+# A POST of a JSON object of the pairs, from the address.
+fn post(target: string, pairs: [(string, string)], from: string): Request {
+  pairs >> std.lists.map(fn((name, value)) { (name, json.Text(value)) }) >> std.maps.from_entries >> json.Object
+    >> json.stringify >> then text { http.request(http.Post, target) with(body: text >> bytes, remote: from) }
+}
+
+fn sign_in(handler: http.Handler, email: string, from: string): int {
+  (post("/auth/sign-in", [("email", email), ("password", "wrong horse")], from) >> handler).status
+}
+
+test "signing in is limited for a client and an email together" {
+  fresh() >> tull.handler -> handler
+  1..=10 >> for _ { handler >> sign_in("ada@example.com", "203.0.113.7") } >> std.lists.all(fn(s) { s == 401 }) >> assert
+  post("/auth/sign-in", [("email", "ADA@example.com "), ("password", "x")], "203.0.113.7") >> handler -> limited
+  limited.status >> assert_eq(429)
+  (limited.headers >> get_or("retry-after", "") >> parse_int ?? 0 > 590) >> assert
+  # the email's owner, elsewhere, and the same client with another email
+  handler >> sign_in("ada@example.com", "198.51.100.2") >> assert_eq(401)
+  handler >> sign_in("bob@example.com", "203.0.113.7") >> assert_eq(401)
+}
+
+test "every POST is limited for a client" {
+  fresh() with(limits: tull.Limits(requests: tull.Limit(max: 3, seconds: 60))) >> tull.handler -> handler
+  1..=3 >> for i { handler >> sign_in("user{i}@example.com", "203.0.113.7") } >> assert_eq([401, 401, 401])
+  handler >> sign_in("user4@example.com", "203.0.113.7") >> assert_eq(429)
+  (post("/auth/sign-up", [("email", "ada@example.com"), ("password", "correct horse")], "203.0.113.7") >> handler).status
+    >> assert_eq(429)
+  handler >> sign_in("user4@example.com", "198.51.100.2") >> assert_eq(401)
+  # GETs aren't counted
+  (http.request(http.Get, "/auth/session") with(remote: "203.0.113.7") >> handler).status >> assert_eq(401)
+}
+
+test "the emails sent to an address are limited, whether it has a user or not" {
+  fresh() with(send_reset: noop) >> tull.handler -> handler
+  post("/auth/sign-up", [("email", "ada@example.com"), ("password", "correct horse")], "203.0.113.7") >> handler -> _
+  fn(email: string, from: string): int {
+    (post("/auth/request-password-reset", [("email", email)], from) >> handler).status
+  } -> reset
+  1..=3 >> for i { reset("ada@example.com", "198.51.100.{i}") } >> assert_eq([202, 202, 202])
+  reset(" Ada@example.com", "198.51.100.9") >> assert_eq(429)
+  1..=3 >> for i { reset("nobody@example.com", "198.51.100.{i}") } >> assert_eq([202, 202, 202])
+  reset("nobody@example.com", "198.51.100.9") >> assert_eq(429)
+  reset("bob@example.com", "198.51.100.9") >> assert_eq(202)
+}
+
+test "a limit that is none, and a request whose address isn't known, aren't counted" {
+  fresh() with(limits: tull.Limits(sign_in: none)) >> tull.handler -> handler
+  1..=12 >> for _ { handler >> sign_in("ada@example.com", "203.0.113.7") } >> std.lists.all(fn(s) { s == 401 }) >> assert
+  fresh() >> tull.handler -> unknown
+  1..=40 >> for _ { unknown >> sign_in("ada@example.com", "") } >> std.lists.all(fn(s) { s == 401 }) >> assert
+}
+
+test "behind a proxy, the client is the one it forwards for" {
+  fresh() with(proxies: 1, limits: tull.Limits(requests: tull.Limit(max: 1, seconds: 60))) >> tull.handler -> handler
+  fn(forwarded: string): int {
+    post("/auth/sign-in", [("email", "ada@example.com"), ("password", "x")], "10.0.0.2") -> request
+    (request with(headers: request.headers >> set("x-forwarded-for", forwarded)) >> handler).status
+  } -> from
+  from("203.0.113.7") >> assert_eq(401)
+  from("203.0.113.7") >> assert_eq(429)
+  from("198.51.100.2") >> assert_eq(401)
+  # what a client writes in the header itself doesn't help it
+  from("1.1.1.1, 203.0.113.7") >> assert_eq(429)
+}
+
+test "a window ends, and the next begins with the next request" {
+  fresh() -> auth
+  auth.store >> tull.count_request("k", 100, 10) >> expect("counted") >> assert_eq((1, 110))
+  auth.store >> tull.count_request("k", 105, 10) >> expect("counted") >> assert_eq((2, 110))
+  auth.store >> tull.count_request("other", 105, 10) >> expect("counted") >> assert_eq((1, 115))
+  auth.store >> tull.count_request("k", 110, 10) >> expect("counted") >> assert_eq((1, 120))
+}
+
+test "a program's own limits" {
+  fresh() -> auth
+  tull.Limit(max: 2, seconds: 60) -> limit
+  auth >> tull.rate_limit("export:ada", limit) >> expect("allowed")
+  auth >> tull.rate_limit("export:ada", limit) >> expect("allowed")
+  auth >> tull.rate_limit("export:ada", limit) >> then r {
+    r >> match {
+      Ok(_) { "allowed" }
+      Err(error) { error >> tull.describe }
+    }
+  } -> said
+  (said >> std.strings.starts_with("too many requests; try again in")) >> assert
+  auth >> tull.rate_limit("export:bob", limit) >> expect("allowed")
+}
