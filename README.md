@@ -355,7 +355,7 @@ the provider's account, is taken already.
 In your `fors.project`:
 
 ```fors
-dependencies: ["tull": Dependency(git: "https://github.com/forslang/tull", version: "0.5.0")],
+dependencies: ["tull": Dependency(git: "https://github.com/forslang/tull", version: "0.6.0")],
 ```
 
 tull needs Fors 0.1.4 or later, for `http.client_address`.
