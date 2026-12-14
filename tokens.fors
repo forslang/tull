@@ -9,6 +9,8 @@ use std.json
 use std.json.{Json, Jsonable}
 use std.lists
 use std.strings
+use std.tasks
+use std.time.durations
 use std.time.timestamps
 
 # Who issues the tokens: its URL, as tokens name it in `iss` (and under
@@ -16,11 +18,16 @@ use std.time.timestamps
 # the audience a token must be for (`aud`, usually the API's own URL; none
 # checks none), where its keys are when not where its discovery document
 # says, and how many seconds of clock difference `exp` and `nbf` allow.
+# Keys kept with `keep_keys` are fetched again once `cache_minutes` have
+# passed, and when a token names a key they don't have, though not more
+# often than every `cooldown_seconds`.
 pub struct Issuer {
   url: string
   audience: string? = none
   jwks_url: string? = none
   leeway_seconds: int = 60
+  cache_minutes: int = 10
+  cooldown_seconds: int = 30
 }
 
 # An issuer's public keys, each with its `kid` when it has one.
@@ -138,6 +145,98 @@ pub fn verify_token[T: Jsonable](token: string, keys: KeySet, issuer: Issuer): R
     Ok(value) { Ok(value) }
     Err(e) { Err(Claims(message: e.message)) }
   }
+}
+
+# An issuer's keys, kept up to date by a task `keep_keys` runs: given to
+# handlers (a services function closing over it, in sluss) and used with
+# `verify_with`.
+pub struct KeptKeys {
+  issuer: Issuer
+  requests: tasks.Sender[KeysRequest]
+}
+
+# What a task keeping keys is asked: the keys it has, or keys with the kid
+# a token names.
+enum KeysRequest {
+  Current(reply: tasks.Sender[KeySet])
+  Wanted(kid: string?, reply: tasks.Sender[KeySet])
+}
+
+# Runs `body` with the issuer's keys, kept up to date while it runs:
+# fetched first (an issuer whose keys can't be had is an `Err` at once),
+# fetched again once `cache_minutes` have passed, and when a token names a
+# key they don't have (when the issuer has rotated its keys), at most every
+# `cooldown_seconds`. A fetch that fails keeps the keys there were.
+#
+# ```fors
+# tull.keep_keys(issuer, fn(keys) {
+#   sluss.app(services(keys)) >> sluss.serve(8080)
+# })?
+# ```
+pub fn keep_keys[T](issuer: Issuer, body: fn(KeptKeys): T): Result[T, TokenError] {
+  issuer >> discover? -> first
+  tasks.channel() -> (requests, inbox)
+  tasks.scope(fn(scope: tasks.Scope) {
+    scope >> tasks.spawn(fn() { inbox >> keep(issuer, first) }) -> _
+    KeptKeys(issuer: issuer, requests: requests) >> body -> result
+    # the body is done with the keys, so their task can end
+    requests >> tasks.close
+    result
+  }) -> result
+  Ok(result)
+}
+
+# Like `verify_token`, with the kept keys and their issuer: a token naming
+# a key they don't have has them fetched again first.
+pub fn verify_with[T: Jsonable](token: string, keys: KeptKeys): Result[T, TokenError] {
+  keys.requests >> tasks.ask(fn(reply) { Current(reply: reply) }) -> current
+  token >> verify_token(current, keys.issuer) -> checked: Result[T, TokenError]
+  checked >> match {
+    Err(UnknownKey) {}
+    _ { return checked }
+  }
+  token >> kid_of -> kid
+  keys.requests >> tasks.ask(fn(reply) { Wanted(kid: kid, reply: reply) }) -> fetched
+  token >> verify_token(fetched, keys.issuer)
+}
+
+# The task keeping an issuer's keys: answering each request in turn,
+# fetching them again when they are old or a token names one they lack.
+fn keep(inbox: tasks.Receiver[KeysRequest], issuer: Issuer, first: KeySet) {
+  first -> mut keys
+  timestamps.now() -> mut fetched_at
+  timestamps.now() -> mut tried_at
+  durations.minutes(issuer.cache_minutes) -> max_age
+  durations.seconds(issuer.cooldown_seconds) -> cooldown
+  inbox >> tasks.messages >> for request {
+    request >> match {
+      Current(reply) {
+        timestamps.since(fetched_at) >= max_age && timestamps.since(tried_at) >= cooldown -> stale
+        (reply, stale)
+      }
+      Wanted(kid, reply) {
+        keys.keys >> lists.any(fn(k) { kid == none || k.kid == kid }) -> known
+        (reply, !known && timestamps.since(tried_at) >= cooldown)
+      }
+    } -> (reply, fetch)
+    if fetch {
+      timestamps.now() => tried_at
+      issuer >> discover >> match {
+        Ok(fresh) {
+          fresh => keys
+          timestamps.now() => fetched_at
+        }
+        Err(_) {}
+      }
+    }
+    reply >> tasks.send(keys)
+  }
+}
+
+# The `kid` a token's header names, or none.
+fn kid_of(token: string): string? {
+  token >> strings.split(".") >> lists.first ?? return none -> header
+  header >> read ?>> json.field("kid") ?>> json.as_text
 }
 
 # The claims signed as a token with the key pair (ES256 or EdDSA), its `kid`

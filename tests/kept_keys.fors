@@ -1,0 +1,120 @@
+# Keys kept up to date: fetched again when a token names one they lack.
+
+use pkg.tull
+use std.crypto
+use std.http
+use std.http.{Request, Response}
+use std.io.files
+use std.json
+use std.time.timestamps
+
+struct Claims: json.Jsonable { iss: string, sub: string, exp: int }
+
+struct Caller: json.Jsonable { sub: string }
+
+fn token(pair: crypto.KeyPair, kid: string): string {
+  Claims(iss: "https://id.example.com", sub: "user-7", exp: timestamps.now().nanoseconds / 1000000000 + 300)
+    >> tull.sign_token(pair, kid)
+}
+
+fn jwks(pairs: [(string, crypto.KeyPair)]): string {
+  pairs >> std.lists.map(fn((kid, pair)) {
+    pair.public >> crypto.public_jwk >> json.as_object ?? [:] >> set("kid", json.Text(kid)) >> json.Object
+  }) -> keys
+  ["keys": json.Array(keys)] >> json.Object >> json.stringify
+}
+
+# A provider answering the JWKS in the file, as it is when asked.
+fn provider(path: string): fn(Request): Response {
+  fn(_request) {
+    path >> files.read >> match {
+      Ok(text) { text >> http.text >> http.with_header("content-type", "application/json") }
+      Err(_) { http.text("gone") >> http.with_status(503) }
+    }
+  }
+}
+
+fn check(token: string, keys: tull.KeptKeys): string {
+  token >> tull.verify_with(keys) -> checked: Result[Caller, tull.TokenError]
+  checked >> match {
+    Ok(caller) { caller.sub }
+    Err(error) { error >> tull.describe_token_error }
+  }
+}
+
+fn issuer(base: string): tull.Issuer {
+  tull.Issuer(url: "https://id.example.com", jwks_url: "{base}/jwks", cooldown_seconds: 0)
+}
+
+test "a key the issuer adds later is fetched when a token names it" {
+  "kept-keys-{crypto.random_bytes(6) >> std.binary.to_hex}.json" -> path
+  crypto.generate_key(crypto.ES256) -> old
+  crypto.generate_key(crypto.EdDSA) -> new
+  jwks([("old", old)]) >> files.write(path) >> expect("written")
+  http.serving(provider(path), fn(base) {
+    tull.keep_keys(issuer(base), fn(keys) {
+      token(old, "old") >> check(keys) -> first
+      token(new, "new") >> check(keys) -> before
+      jwks([("old", old), ("new", new)]) >> files.write(path) >> expect("written")
+      token(new, "new") >> check(keys) -> after
+      token(new, "new") >> check(keys) -> again
+      [first, before, after, again]
+    })
+  }) -> (checked, requests)
+  path >> files.remove >> expect("removed")
+  checked >> expect("keys") >> assert_eq(["user-7", "the token's key isn't one of the issuer's", "user-7", "user-7"])
+  # at the start, for the unknown key, for it again once added; not after
+  requests >> length >> assert_eq(3)
+}
+
+test "a fetch that fails keeps the keys there were" {
+  "kept-keys-{crypto.random_bytes(6) >> std.binary.to_hex}.json" -> path
+  crypto.generate_key(crypto.ES256) -> pair
+  jwks([("one", pair)]) >> files.write(path) >> expect("written")
+  http.serving(provider(path), fn(base) {
+    tull.keep_keys(issuer(base), fn(keys) {
+      path >> files.remove >> expect("removed")
+      token(pair, "two") >> check(keys) -> unknown
+      token(pair, "one") >> check(keys) -> known
+      [unknown, known]
+    })
+  }) -> (checked, _)
+  checked >> expect("keys") >> assert_eq(["the token's key isn't one of the issuer's", "user-7"])
+}
+
+test "within the cooldown, an unknown key isn't fetched again" {
+  "kept-keys-{crypto.random_bytes(6) >> std.binary.to_hex}.json" -> path
+  crypto.generate_key(crypto.ES256) -> pair
+  jwks([("one", pair)]) >> files.write(path) >> expect("written")
+  http.serving(provider(path), fn(base) {
+    tull.keep_keys(issuer(base) with(cooldown_seconds: 60), fn(keys) {
+      [1, 2, 3] >> for _ { token(pair, "other") >> check(keys) }
+    })
+  }) -> (_, requests)
+  path >> files.remove >> expect("removed")
+  requests >> length >> assert_eq(1)
+}
+
+test "an issuer whose keys can't be had is an error at once" {
+  http.serving(fn(_r) { http.not_found() }, fn(base) {
+    tull.keep_keys(issuer(base), fn(_keys) { "ran" })
+  }) -> (result, _)
+  (result >> then r { r >> match { Err(tull.Keys) { true } _ { false } } }) >> assert
+}
+
+test "once the keys are old, a key the issuer removed stops being accepted" {
+  "kept-keys-{crypto.random_bytes(6) >> std.binary.to_hex}.json" -> path
+  crypto.generate_key(crypto.ES256) -> one
+  crypto.generate_key(crypto.ES256) -> two
+  jwks([("one", one)]) >> files.write(path) >> expect("written")
+  http.serving(provider(path), fn(base) {
+    tull.keep_keys(issuer(base) with(cache_minutes: 0), fn(keys) {
+      token(one, "one") >> check(keys) -> before
+      jwks([("two", two)]) >> files.write(path) >> expect("written")
+      token(one, "one") >> check(keys) -> after
+      [before, after]
+    })
+  }) -> (checked, _)
+  path >> files.remove >> expect("removed")
+  checked >> expect("keys") >> assert_eq(["user-7", "the token's key isn't one of the issuer's"])
+}

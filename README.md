@@ -124,15 +124,35 @@ struct Caller: json.Jsonable { sub: string, scope: string? = none }
 request >> tull.bearer ?? "" >> tull.verify_token(keys, issuer) -> caller: Result[Caller, tull.TokenError]
 ```
 
-In a sluss app, the same check is a services function making a `Caller` (as
-above), closing over the issuer and its keys.
-
 `tull.discover` reads the provider's discovery document
 (`{url}/.well-known/openid-configuration`) and fetches the keys its `jwks_uri`
 names; give `jwks_url` to fetch them directly, or build a key set from a JWKS
-document with `tull.key_set`. Fetch them when the program starts: a key the
-provider adds later, when it rotates its keys, is known once they are fetched
-again.
+document with `tull.key_set`.
+
+A provider rotates its keys now and then, so a server keeps them up to date
+with `tull.keep_keys`: it fetches them first (an `Err` at once when it can't),
+then runs the rest of the program with them, fetching them again once they are
+10 minutes old (`cache_minutes`), and when a token names a key they don't have,
+at most every 30 seconds (`cooldown_seconds`). A fetch that fails keeps the
+keys there were. `tull.verify_with` checks a token with them:
+
+```fors
+struct Services { caller: fn(http.Request): Result[Caller, http.Response] }
+
+fn services(keys: tull.KeptKeys): Services {
+  Services(caller: fn(request) {
+    request >> tull.bearer ?? return Err(sluss.problem(401, "sign in")) -> token
+    token >> tull.verify_with(keys) -> checked: Result[Caller, tull.TokenError]
+    checked >> results.map_error(fn(e) { sluss.problem(401, e >> tull.describe_token_error) })
+  })
+}
+
+fn me(caller: Caller): Caller { caller }
+
+tull.keep_keys(issuer, fn(keys) {
+  sluss.app(services(keys)) >> sluss.get("/me", me) >> sluss.serve(8080)
+})?
+```
 
 `tull.verify_token` accepts a token when one of the keys signed it (its `kid`
 and algorithm must match; `none` and HS256 are refused), its `iss` is the
