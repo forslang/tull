@@ -24,6 +24,10 @@ use std.strings
 use std.time.durations
 use std.time.timestamps
 use std.time.timestamps.Timestamp
+use tokens
+
+# Checking tokens an identity provider signs (see tokens.fors).
+pub use tokens.{Issuer, KeySet, Key, TokenError, describe_token_error, discover, key_set, verify_token, sign_token}
 
 # Someone who can sign in: an id of its own, an email (in lower case),
 # maybe a name, when the email was shown to be theirs (none: not yet), and

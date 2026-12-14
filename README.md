@@ -15,8 +15,11 @@ the border that checks who you are before letting you through.
   `AccountStore`, `SessionStore`), so any database can hold them. SQLite comes
   with it.
 
-Sign-in with other providers (OAuth and OpenID Connect), email verification,
-password reset, two-factor codes and passkeys are planned.
+- Checking access tokens an identity provider signs (any OpenID Connect
+  provider, or issuer publishing a JWKS): ES256, EdDSA and RS256.
+
+Signing in through other providers (OAuth and OpenID Connect), email
+verification, password reset, two-factor codes and passkeys are planned.
 
 ## Setting up
 
@@ -97,6 +100,38 @@ error in words.
 
 An unknown email and a wrong password give the same error and take as long, so
 nobody can find out which emails have accounts.
+
+## Tokens from an identity provider
+
+An API whose clients sign in somewhere else (an OpenID Connect provider such as
+Keycloak, Auth0, Google, or an app of your own built on Better Auth) checks the
+access tokens they send against the provider's published keys:
+
+```fors
+tull.Issuer(url: "https://id.example.com", audience: "https://api.example.com") -> issuer
+issuer >> tull.discover? -> keys
+
+struct Caller: json.Jsonable { sub: string, scope: string? = none }
+
+request >> tull.token_of(auth) ?? "" >> tull.verify_token(keys, issuer) -> caller: Result[Caller, tull.TokenError]
+```
+
+`tull.discover` reads the provider's discovery document
+(`{url}/.well-known/openid-configuration`) and fetches the keys its `jwks_uri`
+names; give `jwks_url` to fetch them directly, or build a key set from a JWKS
+document with `tull.key_set`. Fetch them when the program starts: a key the
+provider adds later, when it rotates its keys, is known once they are fetched
+again.
+
+`tull.verify_token` accepts a token when one of the keys signed it (its `kid`
+and algorithm must match; `none` and HS256 are refused), its `iss` is the
+issuer's URL, its `aud` holds the audience (when one is given), and it is
+within its `exp` and `nbf` (with a minute's leeway for clocks that differ). Its
+claims are read as the type wanted where it's used. A `TokenError` says what
+was wrong; `tull.describe_token_error` puts it in words for a 401.
+
+`tull.sign_token(claims, keys, kid)` signs claims with a key pair of your own
+(ES256 or EdDSA), for an issuer of your own or for tests.
 
 ## Other databases
 

@@ -1,0 +1,134 @@
+# Checking tokens an identity provider signs: keys, issuer, audience, times.
+
+use pkg.tull
+use std.crypto
+use std.http
+use std.http.{Request, Response}
+use std.json
+use std.time.timestamps
+
+struct Claims: json.Jsonable {
+  iss: string
+  sub: string
+  aud: string? = none
+  exp: int? = none
+  nbf: int? = none
+  scope: string? = none
+}
+
+struct Caller: json.Jsonable { sub: string, scope: string? = none }
+
+fn now(): int { timestamps.now().nanoseconds / 1000000000 }
+
+fn issuer(): tull.Issuer { tull.Issuer(url: "https://id.example.com", audience: "https://api.example.com") }
+
+fn claims(): Claims {
+  Claims(iss: "https://id.example.com", sub: "user-7", aud: "https://api.example.com", exp: now() + 300, scope: "read")
+}
+
+fn keys_of(keys: crypto.KeyPair, kid: string): tull.KeySet {
+  tull.KeySet(keys: [tull.Key(kid: kid, key: keys.public)])
+}
+
+fn check(token: string, keys: tull.KeySet): string {
+  token >> tull.verify_token(keys, issuer()) -> checked: Result[Caller, tull.TokenError]
+  checked >> match {
+    Ok(caller) { "{caller.sub} {caller.scope ?? "-"}" }
+    Err(error) { error >> tull.describe_token_error }
+  }
+}
+
+test "a token the issuer's key signed is accepted, its claims read" {
+  [crypto.ES256, crypto.EdDSA] >> for algorithm {
+    crypto.generate_key(algorithm) -> pair
+    claims() >> tull.sign_token(pair, "k1") >> check(keys_of(pair, "k1")) >> assert_eq("user-7 read")
+  }
+}
+
+test "a token another key signed, or changed, is refused" {
+  crypto.generate_key(crypto.ES256) -> pair
+  crypto.generate_key(crypto.ES256) -> other
+  claims() >> tull.sign_token(other, "k1") >> check(keys_of(pair, "k1")) >> assert_eq("the token's signature isn't valid")
+  claims() >> tull.sign_token(pair, "k2") >> check(keys_of(pair, "k1")) >> assert_eq("the token's key isn't one of the issuer's")
+  claims() >> tull.sign_token(pair, none) >> check(keys_of(pair, "k1")) >> assert_eq("user-7 read")
+  claims() >> tull.sign_token(pair, "k1") -> token
+  claims() with(sub: "admin") >> tull.sign_token(other, "k1") >> std.strings.split(".") -> forged
+  token >> std.strings.split(".") -> genuine
+  "{genuine >> get(0) ?? ""}.{forged >> get(1) ?? ""}.{genuine >> get(2) ?? ""}" >> check(keys_of(pair, "k1"))
+    >> assert_eq("the token's signature isn't valid")
+}
+
+test "the issuer, audience and times are checked" {
+  crypto.generate_key(crypto.ES256) -> pair
+  keys_of(pair, "k1") -> keys
+  claims() with(iss: "https://evil.example.com") >> tull.sign_token(pair, "k1") >> check(keys) >> assert_eq("the token is from another issuer")
+  claims() with(aud: "https://other.example.com") >> tull.sign_token(pair, "k1") >> check(keys) >> assert_eq("the token is for another audience")
+  claims() with(aud: none) >> tull.sign_token(pair, "k1") >> check(keys) >> assert_eq("the token is for another audience")
+  claims() with(exp: now() - 120) >> tull.sign_token(pair, "k1") >> check(keys) >> assert_eq("the token has expired")
+  claims() with(exp: now() - 10) >> tull.sign_token(pair, "k1") >> check(keys) >> assert_eq("user-7 read")
+  claims() with(exp: none) >> tull.sign_token(pair, "k1") >> check(keys) >> assert_eq("the token has expired")
+  claims() with(nbf: now() + 600) >> tull.sign_token(pair, "k1") >> check(keys) >> assert_eq("the token isn't valid yet")
+  claims() with(nbf: now() + 10) >> tull.sign_token(pair, "k1") >> check(keys) >> assert_eq("user-7 read")
+}
+
+test "without an audience to expect, any is accepted" {
+  crypto.generate_key(crypto.ES256) -> pair
+  claims() with(aud: none) >> tull.sign_token(pair, "k1") -> token
+  token >> tull.verify_token(keys_of(pair, "k1"), issuer() with(audience: none)) -> checked: Result[Caller, tull.TokenError]
+  (checked >> then r { r != Err(tull.WrongAudience) }) >> assert
+}
+
+test "tokens that aren't ones, or are signed with algorithms not accepted, are refused" {
+  crypto.generate_key(crypto.ES256) -> pair
+  keys_of(pair, "k1") -> keys
+  "not a token" >> check(keys) >> assert_eq("the token isn't a JSON web token")
+  "a.b.c" >> check(keys) >> assert_eq("the token isn't a JSON web token")
+  claims() >> tull.sign_token(pair, "k1") >> std.strings.split(".") -> parts
+  # alg none, and HS256
+  "eyJhbGciOiJub25lIn0.{parts >> get(1) ?? ""}." >> check(keys) >> assert_eq("tokens signed with none aren't accepted")
+  "eyJhbGciOiJIUzI1NiJ9.{parts >> get(1) ?? ""}.{parts >> get(2) ?? ""}" >> check(keys) >> assert_eq("tokens signed with HS256 aren't accepted")
+}
+
+test "claims that aren't the type wanted are said so" {
+  crypto.generate_key(crypto.ES256) -> pair
+  claims() >> tull.sign_token(pair, "k1") -> token
+  token >> tull.verify_token(keys_of(pair, "k1"), issuer()) -> checked: Result[[int], tull.TokenError]
+  (checked >> then r { r >> match { Err(tull.Claims) { true } _ { false } } }) >> assert
+}
+
+test "an RS256 token another implementation signed is accepted" {
+  """
+  \{"keys":[\{"kty":"RSA","kid":"rsa-1","use":"sig","alg":"RS256","n":"rcAxHqILrBt5u2-63klHyaVmg2KJwysEW5JudtW2Jhu4RGr-J6oMoafbLyCXIeHROi0escOAGRj93twYExCimBEUMOikhkjMEKGV2Pjp-jpKeXyWsChhKmZl08Za60nAyfioV6qkU9A8VoXOYpcPUQ04Pxk3JDMTL3-DpwZMB3dohprZP0wggG7mxeWUPacArw60VU6TmXZMXrM_RqwO9N7Gtq618bn-coW1XP3gE-3MzFxTjR7BVzDbaHba6MmFkunRUGZTqxHxi6RB_AvElaWAtAtcF7JgCuLI2Knoj2gx_WpMIkRaVzgSRnwRdLP6dtcDbHHX6jCsrnMraZHK6w","e":"AQAB"},\{"kty":"oct","k":"c2VjcmV0"},\{"kty":"EC","crv":"P-256","use":"enc","x":"ELhlZGhfrmXGk3ZygRxiF-Ur5h8x79YaW0hjvwEjIfY","y":"XX1DRmiDkGIumsjTF2GnpagDGAhl0vcagqzJRGE7iZ4"}]}
+  """ >> json.parse >> expect("json") >> tull.key_set >> expect("a key set") -> keys
+  keys.keys >> length >> assert_eq(1)
+  "eyJhbGciOiJSUzI1NiIsImtpZCI6InJzYS0xIiwidHlwIjoiSldUIn0.eyJpc3MiOiJodHRwczovL2lkLmV4YW1wbGUuY29tIiwic3ViIjoidXNlci03IiwiYXVkIjpbImh0dHBzOi8vYXBpLmV4YW1wbGUuY29tIiwib3RoZXIiXSwiZXhwIjo0MTAyNDQ0ODAwLCJzY29wZSI6InJlYWQifQ.inTuElb8Az6-uzRIUO9v1Wg0qvzn04Ubkj9n4fRiOosUYlTRzJk2wQhnahA1BeQv2gmdPuotPsvYTBYQqd2ZsOgRsnta-R3RrngQqwK06tbnD0jFfECvAuxNUcqBi29PKgjMon1Y79sLDhL2McsEvWe3wxU3uKWzYxHolzVO8D4FkXMBZFEvM6rmm32z7lwj8kJpgOZTMBIx7cwm68HW6miFIZZB6KOpUtzUKRlYCHFFwdcIgQKlPBnOSfODNMtvJJ75qQyxVaW94ZUO4Z2aXVZ3LCYk3Y5eikPYuDSpcigtG6oJ1OIVtVLxEhNXW364NaoCyCSllu6iM0ynuWCxiA"
+    >> check(keys) >> assert_eq("user-7 read")
+}
+
+# A provider answering its discovery document and JWKS.
+fn provider(jwks: json.Json): fn(Request): Response {
+  fn(request) {
+    request.path >> match {
+      "/.well-known/openid-configuration" {
+        ["issuer": json.Text("https://id.example.com"), "jwks_uri": json.Text("http://{request >> http.header("host") ?? ""}/jwks")]
+          >> json.Object >> http.json
+      }
+      "/jwks" { jwks >> http.json }
+      _ { http.not_found() }
+    }
+  }
+}
+
+test "an issuer's keys are found through its discovery document" {
+  crypto.generate_key(crypto.EdDSA) -> pair
+  ["keys": json.Array([pair.public >> crypto.public_jwk])] >> json.Object -> jwks
+  http.serving(provider(jwks), fn(base) {
+    (tull.discover(tull.Issuer(url: base)), tull.discover(tull.Issuer(url: "{base}/", jwks_url: "{base}/jwks")),
+      tull.discover(tull.Issuer(url: "{base}/nowhere")))
+  }) -> ((found, direct, missing), requests)
+  found >> expect("keys") >> then k { k.keys >> length } >> assert_eq(1)
+  direct >> expect("keys") >> then k { k.keys >> length } >> assert_eq(1)
+  (missing >> then r { r >> match { Err(tull.Keys) { true } _ { false } } }) >> assert
+  requests >> std.lists.map(fn(r) { r.path }) >> assert_eq(["/.well-known/openid-configuration", "/jwks", "/jwks",
+    "/nowhere/.well-known/openid-configuration"])
+}
